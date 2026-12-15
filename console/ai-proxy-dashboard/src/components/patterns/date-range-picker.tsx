@@ -181,7 +181,7 @@ export function DateRangePicker({
 
       <PopoverContent
         align="end"
-        className="w-auto p-0 rounded-none border border-border shadow-lg"
+        className="max-h-[min(80dvh,var(--radix-popover-content-available-height))] w-auto max-w-[calc(100vw-2rem)] overflow-auto rounded-none border border-border p-0 shadow-lg"
       >
         <div className="flex flex-col md:flex-row divide-y md:divide-y-0 md:divide-x divide-border">
           {/* 左侧：快捷预设 */}

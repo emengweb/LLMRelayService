@@ -5,6 +5,7 @@ import postgres from 'postgres';
 import { dirname } from 'node:path';
 import { mkdirSync } from 'node:fs';
 import { getDatabaseUrl, getDbDriver, getSqliteFilePath } from './config';
+import { ensureDialectMarker } from './dialect-guard';
 import { TEST_DATABASE_URL } from './test-database';
 
 export type MigrationStatus =
@@ -130,14 +131,19 @@ export async function runMigrations(databaseUrl = getDatabaseUrl(), force = fals
   }
 
   const migrationPromise = (async (): Promise<MigrationStatus> => {
-    if (isTestDatabase(databaseUrl)) {
-      return { state: 'skipped', reason: 'Test database detected' };
+    if (!isTestDatabase(databaseUrl)) ensureDialectMarker();
+    // A PostgreSQL test database is expected to be provisioned/migrated
+    // externally, so skip. A SQLite test database is a fresh local file
+    // (see test/setup.ts) and must be migrated in-process like production.
+    if (isTestDatabase(databaseUrl) && getDbDriver() === 'postgres') {
+      return { state: 'skipped', reason: 'External PostgreSQL test database (pre-migrated)' };
     }
 
-    if (getDbDriver() === 'sqlite') {
-      return runSqliteMigrations(databaseUrl);
-    }
-    return runPostgresMigrations(databaseUrl);
+    const result = getDbDriver() === 'sqlite'
+      ? await runSqliteMigrations(databaseUrl)
+      : await runPostgresMigrations(databaseUrl);
+    if (result.state === 'success' && !isTestDatabase(databaseUrl)) ensureDialectMarker(true);
+    return result;
   })();
 
   migrationPromises.set(databaseUrl, migrationPromise);

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { cn } from "@/lib/utils"
 import {
   Copy,
@@ -457,6 +457,8 @@ export function ProvidersPage({
   const [typeFilter, setTypeFilter] = useState("all")
   const [statusFilter, setStatusFilter] = useState("all")
   const [dialogOpen, setDialogOpen] = useState(false)
+  const mobileEditRef = useRef<HTMLButtonElement>(null)
+  const selectedProviderRef = useRef<HTMLElement | null>(null)
   const [dialogMode, setDialogMode] = useState<DialogMode>("create")
   const [createOpen, setCreateOpen] = useState(false)
   const [createEnabled, setCreateEnabled] = useState(true)
@@ -490,6 +492,12 @@ export function ProvidersPage({
   const [configDialogMode, setConfigDialogMode] = useState<"import" | "export">("export")
   const [configJson, setConfigJson] = useState("")
   const [configError, setConfigError] = useState("")
+
+  useEffect(() => {
+    if (dialogOpen && window.matchMedia("(max-width: 1023px)").matches) {
+      mobileEditRef.current?.focus()
+    }
+  }, [dialogOpen])
 
   const loadProviders = useCallback(async () => {
     try {
@@ -618,6 +626,7 @@ export function ProvidersPage({
   }
 
   async function openEditDialog(provider: ProviderInfo) {
+    selectedProviderRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
     setDialogMode("edit")
     setActiveProvider(provider)
     setFormState(createFormState(provider))
@@ -838,7 +847,7 @@ export function ProvidersPage({
     }
     return (
       <form className="flex flex-col" onSubmit={handleSubmit}>
-        <div className="flex items-center gap-2.5 border-b border-border px-6 py-4">
+        <div className="flex flex-wrap items-center gap-2.5 border-b border-border px-4 py-4 break-all sm:px-6">
           <span className="text-[15px] font-extrabold">
             {t("providers.editChannel")}
           </span>
@@ -881,7 +890,7 @@ export function ProvidersPage({
             </>
           ) : null}
         </div>
-        <div className="flex flex-col gap-5 px-6 py-5">
+        <div className="flex min-w-0 flex-col gap-5 px-4 py-5 sm:px-6">
           {formError ? (
             <Alert variant="destructive">
               <AlertTitle>{t("common.saveFailed")}</AlertTitle>
@@ -995,7 +1004,7 @@ export function ProvidersPage({
                 {formState.models.filter((r) => r.model.trim() !== "").map((row) => (
                   <span
                     key={row.id}
-                    className="inline-flex items-center gap-1 rounded-lg border border-[#cfe8ea] bg-[#eef8f8] px-2.5 py-1 text-xs text-[#0c7c86]"
+                    className="inline-flex max-w-full items-center gap-1 break-all rounded-lg border border-[#cfe8ea] bg-[#eef8f8] px-2.5 py-1 text-xs text-[#0c7c86]"
                   >
                     {row.model}
                     <button
@@ -1163,10 +1172,10 @@ export function ProvidersPage({
             </EmptyContent>
           </Empty>
         ) : (
-          <div className="grid min-h-[calc(100vh-9rem)] flex-1 grid-cols-1 overflow-hidden lg:grid-cols-[1fr_1.05fr]">
+          <div className="grid min-w-0 flex-1 grid-cols-1 lg:min-h-[calc(100vh-9rem)] lg:grid-cols-[minmax(0,1fr)_minmax(0,1.05fr)] lg:overflow-hidden">
             {/* Channel list */}
-            <div className="flex min-h-0 flex-col border-b border-border lg:border-b-0 lg:border-r">
-              <div className="flex items-center justify-between gap-2 border-b border-border px-5 py-3">
+            <div className={cn("min-h-0 min-w-0 flex-col border-b border-border lg:flex lg:border-b-0 lg:border-r", dialogOpen ? "hidden" : "flex")}>
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border px-4 py-3 sm:px-5">
                 <span className="text-[13px] text-muted-foreground">
                   共 <b className="font-mono font-semibold text-foreground">{displayedProviders.length}</b> 个渠道 · {providerStats.enabledCount} {t("common.enabled")}
                 </span>
@@ -1193,8 +1202,8 @@ export function ProvidersPage({
                   </Button>
                 </div>
               </div>
-              <div className="flex items-center gap-2 border-b border-border px-5 py-2.5">
-                <div className="relative min-w-0 flex-1">
+              <div className="flex flex-wrap items-center gap-2 border-b border-border px-4 py-2.5 sm:px-5">
+                <div className="relative min-w-0 basis-full sm:basis-auto sm:flex-1">
                   <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
                   <Input
                     value={searchQuery}
@@ -1241,7 +1250,7 @@ export function ProvidersPage({
                           !provider.enabled && "opacity-60",
                         )}
                       >
-                        <div className="flex items-center gap-2.5">
+                        <div className="flex flex-wrap items-center gap-2.5 break-all">
                           <span
                             className="h-2 w-2 shrink-0 rounded-full"
                             style={{ background: provider.enabled ? "var(--lrs-success)" : "var(--lrs-faint)" }}
@@ -1264,13 +1273,13 @@ export function ProvidersPage({
                           ) : null}
                           <span className="ml-auto font-mono text-[11px] text-muted-foreground">priority {provider.priority}</span>
                         </div>
-                        <div className="mt-1.5 font-mono text-[11px] text-muted-foreground">{provider.targetBaseUrl}</div>
+                        <div className="mt-1.5 break-all font-mono text-[11px] text-muted-foreground">{provider.targetBaseUrl}</div>
                         {provider.models.length ? (
                           <div className="mt-2 flex flex-wrap gap-1.5">
                             {provider.models.slice(0, 4).map((m) => (
                               <span
                                 key={m.model}
-                                className="rounded-md border border-border bg-muted px-2 py-0.5 font-mono text-[10px] text-muted-foreground"
+                                className="max-w-full break-all rounded-md border border-border bg-muted px-2 py-0.5 font-mono text-[10px] text-muted-foreground"
                               >
                                 {m.model}
                               </span>
@@ -1287,14 +1296,28 @@ export function ProvidersPage({
               </div>
             </div>
             {/* Edit pane */}
-            <div className="flex min-h-0 flex-col overflow-auto">{renderEditPane()}</div>
+            <div className={cn("min-h-0 min-w-0 flex-col lg:flex lg:overflow-auto", dialogOpen ? "flex" : "hidden")}>
+              <Button
+                ref={mobileEditRef}
+                type="button"
+                variant="outline"
+                className="my-3 self-start lg:hidden"
+                onClick={() => {
+                  setDialogOpen(false)
+                  window.requestAnimationFrame(() => selectedProviderRef.current?.focus())
+                }}
+              >
+                {t("common.back", { defaultValue: "Back" })}
+              </Button>
+              {renderEditPane()}
+            </div>
           </div>
         )}
       </div>
 
       {/* 新增渠道弹窗 — Design: LRS Clear 风格五 */}
       <Dialog open={createOpen} onOpenChange={setCreateOpen}>
-        <DialogContent className="gap-0 overflow-hidden p-0 sm:max-w-[600px]">
+        <DialogContent className="gap-0 overflow-y-auto p-0 sm:max-w-[600px]">
           <DialogHeader className="flex-row items-center gap-3 space-y-0 border-b border-border px-7 py-5">
             <span className="flex h-[30px] w-[30px] shrink-0 items-center justify-center rounded-[9px] bg-accent text-[17px] font-bold text-primary">
               +
@@ -1419,7 +1442,7 @@ export function ProvidersPage({
                   {formState.models.filter((r) => r.model.trim() !== "").map((row) => (
                     <span
                       key={row.id}
-                      className="inline-flex items-center gap-1 rounded-lg border border-[#cfe8ea] bg-[#eef8f8] px-2.5 py-1 text-xs text-[#0c7c86]"
+                      className="inline-flex max-w-full items-center gap-1 break-all rounded-lg border border-[#cfe8ea] bg-[#eef8f8] px-2.5 py-1 text-xs text-[#0c7c86]"
                     >
                       {row.model}
                       <button

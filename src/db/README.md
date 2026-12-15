@@ -9,6 +9,8 @@
 
 > 目标数据库在部署时固定，运行时不支持切换，避免数据割裂问题。
 
+容器未设置连接串时默认使用 `sqlite:///app/data/llm-relay.sqlite`，请持久化 `/app/data`；源码启动请显式配置 `DATABASE_URL`。启动会在 SQLite 文件所在目录或 PostgreSQL 的 `./data`（可通过 `DATA_DIR` 指定）记录 `.db-dialect`。已有标记与驱动不一致时请恢复原连接，或为新部署选择独立目录。迁移不会在两种数据库之间复制数据。`bun test` 默认使用独立临时 SQLite；仅将 `TEST_DATABASE_URL` 指向专用测试库。
+
 ### 双方言结构
 
 - `schema.pg.ts` — PostgreSQL 表定义（`pg-core`）

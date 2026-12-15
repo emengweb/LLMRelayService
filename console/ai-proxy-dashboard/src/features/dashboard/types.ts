@@ -418,7 +418,21 @@ export type CustomModelFallbackRule = {
   fallbacks: string[]
 }
 
+export type RelayErrorAction = "return" | "retry" | "switch" | "cooldown"
+export type RelayErrorRule = {
+  field: "code" | "type" | "message"
+  keyword: string
+  statuses: number[]
+  action: RelayErrorAction
+}
+
 export type GatewayFailoverPolicy = {
+  smartFailover: boolean
+  maxTotalAttempts: number
+  firstProgressTimeoutMs: number
+  totalTimeoutMs: number
+  errorActions: Partial<Record<string, RelayErrorAction>>
+  customErrorRules: RelayErrorRule[]
   enabled: boolean
   retryAttempts: number
   modelFallbackMode: ModelFallbackMode

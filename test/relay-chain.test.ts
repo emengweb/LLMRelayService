@@ -1,0 +1,397 @@
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, spyOn } from 'bun:test';
+import app from '../src/index';
+import { waitForPendingConsoleLogTasks } from '../src/console-log-tasks';
+import * as consoleStore from '../src/console-store';
+import { loadModelAliasesForTest, loadProviderConfigsForTest, resetProviderConfigCache, type ConfigEntry } from '../src/config';
+import { clearGatewayFailoverPolicyCache, loadFailoverPolicyForTest } from '../src/gateway-failover';
+import { clearGatewayTimeoutSettingsCache, forceTimeoutSettingsForTest } from '../src/gateway-timeouts';
+import * as resilience from '../src/relay-resilience';
+
+const gatewayKey = 'test-relay-chain-admin-key';
+const model = 'chain-model';
+const sseHeaders = { 'Content-Type': 'text/event-stream' };
+const tokenEvent = 'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n';
+const lateError = 'event: error\ndata: {"error":{"code":"insufficient_quota"}}\n\n';
+const requestLog: Array<{ channel: string; model: string }> = [];
+const replies: Array<() => Response | Promise<Response>> = [];
+let server: ReturnType<typeof Bun.serve>;
+let previousGatewayKey: string | undefined;
+let requestWrite: ReturnType<typeof mockRequestWrite>;
+let responseWrite: ReturnType<typeof mockResponseWrite>;
+
+const mockRequestWrite = () => spyOn(consoleStore, 'saveConsoleRequest').mockResolvedValue(undefined);
+const mockResponseWrite = () => spyOn(consoleStore, 'saveConsoleResponse').mockResolvedValue(undefined);
+
+beforeAll(() => {
+  previousGatewayKey = process.env.GATEWAY_API_KEY;
+  process.env.GATEWAY_API_KEY = gatewayKey;
+  server = Bun.serve({
+    hostname: '127.0.0.1',
+    port: 0,
+    async fetch(request) {
+      const channel = new URL(request.url).pathname.split('/')[1]!;
+      const body = await request.json() as { model: string };
+      requestLog.push({ channel, model: body.model });
+      return replies.shift()?.() ?? ok(body.model);
+    },
+  });
+});
+
+beforeEach(() => {
+  requestLog.length = 0;
+  replies.length = 0;
+  resetProviderConfigCache();
+  loadModelAliasesForTest({});
+  forceTimeoutSettingsForTest({
+    defaultFirstByteTimeoutMs: 2_000,
+    streamFirstByteTimeoutMs: 2_000,
+    imageFirstByteTimeoutMs: 2_000,
+    responseIdleTimeoutMs: 2_000,
+  });
+  requestWrite = mockRequestWrite();
+  responseWrite = mockResponseWrite();
+});
+
+afterEach(async () => {
+  await waitForPendingConsoleLogTasks();
+  requestWrite.mockRestore();
+  responseWrite.mockRestore();
+});
+
+afterAll(async () => {
+  await server?.stop(true);
+  if (previousGatewayKey === undefined) delete process.env.GATEWAY_API_KEY;
+  else process.env.GATEWAY_API_KEY = previousGatewayKey;
+  resetProviderConfigCache();
+  clearGatewayTimeoutSettingsCache();
+  clearGatewayFailoverPolicyCache();
+});
+
+function provider(channel: string, priority: number, upstreamModel = model, enabled = true): ConfigEntry {
+  return {
+    type: 'openai',
+    targetBaseUrl: `http://127.0.0.1:${server.port}/${channel}/v1`,
+    auth: { header: 'authorization', value: 'upstream-key' },
+    models: [{ model: upstreamModel }],
+    providerUuid: `uuid-${channel}`,
+    priority,
+    enabled,
+  };
+}
+
+function useProviders(...channels: string[]): void {
+  loadProviderConfigsForTest(Object.fromEntries(channels.map((channel, index) => [
+    channel, provider(channel, channels.length - index),
+  ])));
+}
+
+function request(options: { path?: string; model?: string; stream?: boolean; signal?: AbortSignal } = {}) {
+  return app.fetch(new Request(`http://gateway.internal${options.path ?? '/v1/chat/completions'}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${gatewayKey}` },
+    body: JSON.stringify({ model: options.model ?? model, messages: [{ role: 'user', content: 'Hello' }], stream: options.stream }),
+    signal: options.signal,
+  }));
+}
+
+function ok(upstreamModel = model): Response {
+  return Response.json({ model: upstreamModel, choices: [{ message: { role: 'assistant', content: 'ok' } }] });
+}
+
+function httpError(status: number, message = 'Upstream unavailable', headers?: HeadersInit): Response {
+  return Response.json({ error: { message } }, { status, headers });
+}
+
+function calledChannels(): string[] {
+  return requestLog.map(({ channel }) => channel);
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => { resolve = done; });
+  return { promise, resolve };
+}
+
+describe('relay route chain', () => {
+  it('continues through three queued fallbacks when each preceding route fails', async () => {
+    useProviders('long-a', 'long-b', 'long-c', 'long-d');
+    loadFailoverPolicyForTest({ retryAttempts: 0, maxFallbackAttempts: 3, modelFallbackMode: 'same_model' });
+    replies.push(() => httpError(500), () => httpError(502), () => httpError(503));
+
+    const response = await request();
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ model });
+    expect(calledChannels()).toEqual(['long-a', 'long-b', 'long-c', 'long-d']);
+    expect(requestWrite.mock.calls[0]?.[0].failover_chain).toEqual(['long-a', 'long-b', 'long-c']);
+  });
+
+  it('dedupes alias, custom, and global candidates in their first-seen order', async () => {
+    loadProviderConfigsForTest({
+      'alias-a': provider('alias-a', 40, 'real-a'),
+      'alias-b': provider('alias-b', 30, 'real-b'),
+      'alias-c': provider('alias-c', 20, 'real-c'),
+      'alias-d': provider('alias-d', 10, 'real-d'),
+      'alias-disabled': provider('alias-disabled', 50, 'real-off', false),
+    });
+    loadModelAliasesForTest({
+      virtual: {
+        provider: 'uuid-alias-a', model: 'real-a',
+        targets: [
+          { provider: 'uuid-alias-a', model: 'real-a' },
+          { provider: 'alias-disabled', model: 'real-off' },
+          { provider: 'uuid-alias-b', model: 'real-b' },
+          { provider: 'alias-b', model: 'real-b' },
+        ],
+      },
+      duplicate: { provider: 'alias-b', model: 'real-b' },
+    });
+    loadFailoverPolicyForTest({
+      retryAttempts: 0,
+      maxFallbackAttempts: 3,
+      modelFallbackMode: 'any_model',
+      customModelFallbacks: [{ model: 'virtual', fallbacks: ['duplicate', 'alias-c:real-c', 'alias-a:real-a'] }],
+    });
+    replies.push(() => httpError(500), () => httpError(500), () => httpError(500));
+
+    const response = await request({ model: 'virtual' });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ model: 'real-d' });
+    expect(requestLog).toEqual([
+      { channel: 'alias-a', model: 'real-a' },
+      { channel: 'alias-b', model: 'real-b' },
+      { channel: 'alias-c', model: 'real-c' },
+      { channel: 'alias-d', model: 'real-d' },
+    ]);
+  });
+
+  it('allows same-route retries but never switches an explicit provider request', async () => {
+    useProviders('explicit-a', 'explicit-b');
+    loadModelAliasesForTest({ virtual: { provider: 'explicit-b', model } });
+    loadFailoverPolicyForTest({
+      smartFailover: true,
+      retryAttempts: 1,
+      maxFallbackAttempts: 3,
+      modelFallbackMode: 'any_model',
+      customModelFallbacks: [{ model: 'virtual', fallbacks: [`explicit-b:${model}`] }],
+    });
+    replies.push(() => httpError(500), () => httpError(502, 'Explicit route final error'));
+
+    const response = await request({ path: '/providers/explicit-a/v1/chat/completions', model: 'virtual' });
+    expect(response.status).toBe(502);
+    expect(await response.json()).toEqual({ error: { message: 'Explicit route final error' } });
+    expect(requestLog).toEqual([
+      { channel: 'explicit-a', model: 'virtual' },
+      { channel: 'explicit-a', model: 'virtual' },
+    ]);
+  });
+
+  it('does not retry, switch, or cool down when failover is disabled', async () => {
+    useProviders('disabled-a', 'disabled-b');
+    loadFailoverPolicyForTest({ enabled: false, smartFailover: true });
+    replies.push(() => httpError(429, 'Disabled'), () => ok());
+
+    const failed = await request();
+    expect(failed.status).toBe(429);
+    expect(await failed.json()).toEqual({ error: { message: 'Disabled' } });
+    loadFailoverPolicyForTest({ smartFailover: true });
+    const again = await request();
+    expect(again.status).toBe(200);
+    await again.text();
+    expect(calledChannels()).toEqual(['disabled-a', 'disabled-a']);
+  });
+
+  it('counts per-route retries independently and returns the last error at the total attempt limit', async () => {
+    useProviders('budget-a', 'budget-b', 'budget-c');
+    loadFailoverPolicyForTest({ smartFailover: true, retryAttempts: 1, maxFallbackAttempts: 2, maxTotalAttempts: 4 });
+    replies.push(() => httpError(500), () => httpError(500), () => httpError(500), () => httpError(502, 'Final attempt'));
+
+    const response = await request();
+    expect(response.status).toBe(502);
+    expect(await response.json()).toEqual({ error: { message: 'Final attempt' } });
+    expect(calledChannels()).toEqual(['budget-a', 'budget-a', 'budget-b', 'budget-b']);
+    expect(requestWrite.mock.calls[0]?.[0]).toMatchObject({ retry_attempt: 1, failover_from: 'budget-a' });
+  });
+});
+
+describe('smart relay before the first write', () => {
+  it('runs business JSON and early SSE errors through failover, but preserves an error after progress', async () => {
+    useProviders('stream-a', 'stream-b', 'stream-c', 'stream-d');
+    loadFailoverPolicyForTest({ smartFailover: true, retryAttempts: 0, maxFallbackAttempts: 3 });
+    const earlyError = 'event: error\ndata: {"error":{"code":"invalid_api_key"}}\n\n';
+    replies.push(
+      () => Response.json({ error: { code: 'insufficient_quota' } }),
+      () => new Response(earlyError, { headers: sseHeaders }),
+      () => new Response(tokenEvent + lateError, { headers: sseHeaders }),
+    );
+
+    const response = await request({ stream: true });
+    expect(response.status).toBe(200);
+    expect(await response.text()).toBe(tokenEvent + lateError);
+    expect(calledChannels()).toEqual(['stream-a', 'stream-b', 'stream-c']);
+  });
+
+  it('skips cooled candidates without consuming a switch and returns Retry-After when none are healthy', async () => {
+    useProviders('cool-a', 'cool-b', 'cool-c', 'cool-d');
+    loadFailoverPolicyForTest({ smartFailover: true, retryAttempts: 0, maxFallbackAttempts: 2 });
+    const limited = () => httpError(429, 'Rate limited', { 'Retry-After': '30' });
+    replies.push(limited, limited, () => httpError(503), () => ok());
+    const explicitPath = '/providers/cool-b/v1/chat/completions';
+    const first = await request({ path: explicitPath });
+    expect(first.status).toBe(429);
+    await first.text();
+    const cooled = await request({ path: explicitPath });
+    expect(cooled.status).toBe(503);
+    expect(Number(cooled.headers.get('Retry-After'))).toBeGreaterThan(0);
+    await cooled.text();
+
+    const response = await request();
+    expect(response.status).toBe(200);
+    await response.text();
+    expect(calledChannels()).toEqual(['cool-b', 'cool-a', 'cool-c', 'cool-d']);
+
+    const again = await request();
+    expect(again.status).toBe(200);
+    await again.text();
+    expect(requestLog[requestLog.length - 1]?.channel).toBe('cool-c');
+  });
+
+  it('counts the first backup against the switch budget when the primary is cooling', async () => {
+    useProviders('cool-primary', 'cool-backup', 'cool-over-budget');
+    loadFailoverPolicyForTest({ smartFailover: true, retryAttempts: 0, maxFallbackAttempts: 1 });
+    replies.push(() => httpError(429), () => httpError(503), () => ok());
+    const limited = await request({ path: '/providers/cool-primary/v1/chat/completions' });
+    await limited.text();
+    const response = await request();
+    expect(response.status).toBe(503);
+    await response.text();
+    expect(calledChannels()).toEqual(['cool-primary', 'cool-backup']);
+  });
+
+  it('starts the stream progress deadline before the upstream sends headers', async () => {
+    useProviders('slow-headers', 'fast-headers');
+    loadFailoverPolicyForTest({ smartFailover: true, retryAttempts: 0, firstProgressTimeoutMs: 100 });
+    replies.push(async () => { await Bun.sleep(350); return ok(); }, () => ok());
+    const response = await request({ stream: true });
+    await response.text();
+    expect(calledChannels()).toEqual(['slow-headers', 'fast-headers']);
+  });
+
+  it('publishes a retry cooldown before the next queued same-route retry can start', async () => {
+    useProviders('slot-a', 'slot-b');
+    loadFailoverPolicyForTest({ smartFailover: true, retryAttempts: 1, maxFallbackAttempts: 1 });
+    const queued = deferred<void>();
+    const heldRetry = deferred<Response>();
+    const originalWithRetrySlot = resilience.withRetrySlot;
+    let entries = 0;
+    const slot = spyOn(resilience, 'withRetrySlot').mockImplementation((key, signal, run) => {
+      const result = originalWithRetrySlot(key, signal, run);
+      if (++entries === 2) queued.resolve();
+      return result;
+    });
+    const bothInitial = deferred<void>();
+    replies.push(
+      async () => { await bothInitial.promise; return httpError(500); },
+      () => { bothInitial.resolve(); return httpError(500); },
+      () => heldRetry.promise,
+    );
+
+    const requests = [request(), request()];
+    try {
+      await Promise.race([queued.promise, ...requests]);
+      expect(entries).toBe(2);
+      heldRetry.resolve(httpError(429, 'Rate limited'));
+      const responses = await Promise.all(requests);
+      expect(responses.map(({ status }) => status)).toEqual([200, 200]);
+      await Promise.all(responses.map((response) => response.text()));
+      expect(calledChannels()).toEqual(['slot-a', 'slot-a', 'slot-a', 'slot-b', 'slot-b']);
+    } finally {
+      bothInitial.resolve();
+      heldRetry.resolve(ok());
+      try {
+        await Promise.all(requests.map(async (pending) => {
+          const response = await pending;
+          if (!response.bodyUsed) await response.body?.cancel();
+        }));
+      } finally {
+        slot.mockRestore();
+      }
+    }
+  });
+
+  it('expires the total budget while waiting on Retry-After without making another request', async () => {
+    useProviders('delay-a', 'delay-b');
+    loadFailoverPolicyForTest({ smartFailover: true, totalTimeoutMs: 250, errorActions: { status_429: 'retry' } });
+    replies.push(() => httpError(429, 'Rate limited', { 'Retry-After': '2' }));
+
+    const response = await request();
+    expect(response.status).toBe(504);
+    expect(await response.text()).toContain('Total upstream time budget');
+    expect(calledChannels()).toEqual(['delay-a']);
+  });
+
+  it('expires the total budget while inspecting a stalled, metadata-only SSE stream', async () => {
+    useProviders('stall-a', 'stall-b');
+    loadFailoverPolicyForTest({ smartFailover: true, firstProgressTimeoutMs: 0, totalTimeoutMs: 250 });
+    replies.push(() => new Response(new ReadableStream({
+      async start(controller) {
+        controller.enqueue(new TextEncoder().encode(': keepalive\n\n'));
+        await Bun.sleep(500);
+        controller.close();
+      },
+    }), { headers: sseHeaders }));
+
+    const response = await request({ stream: true });
+    expect(response.status).toBe(504);
+    expect(await response.text()).toContain('Total upstream time budget');
+    expect(calledChannels()).toEqual(['stall-a']);
+  });
+
+  it('does not retry or switch after the client cancels an in-flight request', async () => {
+    useProviders('cancel-a', 'cancel-b');
+    loadFailoverPolicyForTest({ smartFailover: true });
+    const seen = deferred<void>();
+    const release = deferred<Response>();
+    replies.push(() => {
+      seen.resolve();
+      return release.promise;
+    });
+    const controller = new AbortController();
+    const pending = request({ signal: controller.signal });
+    try {
+      await seen.promise;
+      controller.abort();
+      const response = await pending;
+      expect(response.status).toBe(499);
+      await response.text();
+      expect(calledChannels()).toEqual(['cancel-a']);
+    } finally {
+      release.resolve(ok());
+    }
+  });
+
+  it('does not abort a committed SSE stream when the total budget expires', async () => {
+    useProviders('commit-a', 'commit-b');
+    loadFailoverPolicyForTest({ smartFailover: true, totalTimeoutMs: 300 });
+    const lateChunk = deferred<string>();
+    const encoder = new TextEncoder();
+    replies.push(() => new Response(new ReadableStream<Uint8Array>({
+      async start(controller) {
+        controller.enqueue(encoder.encode(tokenEvent));
+        controller.enqueue(encoder.encode(await lateChunk.promise));
+        controller.close();
+      },
+    }), { headers: sseHeaders }));
+
+    const response = await request({ stream: true });
+    try {
+      expect(response.status).toBe(200);
+      await Bun.sleep(350);
+      lateChunk.resolve(lateError);
+      expect(await response.text()).toBe(tokenEvent + lateError);
+      expect(calledChannels()).toEqual(['commit-a']);
+    } finally {
+      lateChunk.resolve(lateError);
+      if (!response.bodyUsed) await response.body?.cancel();
+    }
+  });
+});

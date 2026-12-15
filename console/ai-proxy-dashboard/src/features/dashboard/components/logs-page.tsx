@@ -58,7 +58,15 @@ export function LogsPage({
   const [detail, setDetail] = useState<ConsoleRequestDetail | null>(null)
   const [detailError, setDetailError] = useState("")
   const detailLoadRef = useRef(0)
+  const mobileBackRef = useRef<HTMLButtonElement>(null)
+  const selectedRowRef = useRef<HTMLElement | null>(null)
   const { t } = useTranslation()
+
+  useEffect(() => {
+    if (selectedId && window.matchMedia("(max-width: 1023px)").matches) {
+      mobileBackRef.current?.focus()
+    }
+  }, [selectedId])
 
   useEffect(() => {
     if (!selectedId) {
@@ -67,6 +75,7 @@ export function LogsPage({
       return
     }
     const loadId = ++detailLoadRef.current
+    setDetail(null)
     setDetailError("")
     void (async () => {
       try {
@@ -165,11 +174,11 @@ export function LogsPage({
   ]
 
   return (
-    <div className="flex h-full flex-col gap-0">
+    <div className="flex min-h-0 min-w-0 flex-col gap-0 lg:h-full">
       {/* Filter Bar — inline, no Card */}
-      <div className="flex items-center gap-2.5 border-b border-border bg-card px-6 py-3">
+      <div className="flex flex-wrap items-center gap-2.5 border-b border-border bg-card px-1 py-3 sm:px-6">
         {/* Search */}
-        <div className="relative flex-1" style={{ maxWidth: 280 }}>
+        <div className="relative min-w-0 basis-full lg:max-w-[280px] lg:flex-1">
           <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground/60" />
           <Input
             value={searchQuery}
@@ -282,9 +291,9 @@ export function LogsPage({
       </div>
 
       {/* Master-detail layout — 1.45fr 1fr, matching design spec */}
-      <div className="grid min-h-0 flex-1 grid-cols-[1.45fr_1fr]">
+      <div className="grid min-h-0 min-w-0 flex-1 grid-cols-1 lg:grid-cols-[minmax(0,1.45fr)_minmax(0,1fr)]">
         {/* Left: compact log table */}
-        <div className="flex h-full min-h-0 flex-col border-r border-border overflow-hidden">
+        <div className={`${selectedId ? "hidden lg:flex" : "flex"} min-h-0 min-w-0 flex-col lg:h-full lg:overflow-hidden lg:border-r lg:border-border`}>
           <RequestLogTable
             variant="compact"
             loading={loading}
@@ -294,7 +303,10 @@ export function LogsPage({
             sortBy={sortBy}
             sortOrder={sortOrder}
             onSort={handleSortChange}
-            onSelect={(requestId) => setSelectedId(requestId)}
+            onSelect={(requestId) => {
+              selectedRowRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
+              setSelectedId(requestId)
+            }}
             onApplyRouteFilter={setRouteFilter}
             onApplyModelFilter={setModelFilter}
             onApplySourceTypeFilter={setSourceTypeFilter}
@@ -314,8 +326,27 @@ export function LogsPage({
         </div>
 
         {/* Right: detail view */}
-        <div className="flex h-full min-h-0 flex-col overflow-hidden">
-          <DetailView detail={detail} error={detailError} />
+        <div className={`${selectedId ? "flex" : "hidden lg:flex"} min-h-0 min-w-0 flex-col lg:h-full lg:overflow-hidden`}>
+          <Button
+            ref={mobileBackRef}
+            type="button"
+            variant="outline"
+            className="my-3 self-start lg:hidden"
+            onClick={() => {
+              detailLoadRef.current += 1
+              setSelectedId(null)
+              window.requestAnimationFrame(() => selectedRowRef.current?.focus())
+            }}
+          >
+            {t("detail.backToLogs")}
+          </Button>
+          {selectedId && !detail && !detailError ? (
+            <div role="status" className="flex min-h-40 items-center justify-center text-xs text-muted-foreground">
+              {t("common.loading")}
+            </div>
+          ) : (
+            <DetailView detail={detail} error={detailError} />
+          )}
         </div>
       </div>
     </div>

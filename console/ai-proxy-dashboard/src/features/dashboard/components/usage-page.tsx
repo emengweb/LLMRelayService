@@ -144,7 +144,7 @@ export function UsagePage({
   const hasActiveFilters = Boolean(clientFilter || routeFilter || modelFilter)
 
   return (
-    <div className="flex flex-col gap-6">
+      <div className="flex min-w-0 flex-col gap-6">
       {/* 规范 PageHeader */}
       <PageHeader
         icon={BarChart3}
@@ -173,30 +173,27 @@ export function UsagePage({
         <div className="flex flex-wrap items-center gap-2 border border-border bg-muted/20 px-3.5 py-2 text-xs">
           <span className="text-muted-foreground">{t("usage.activeFilter")}:</span>
           {clientFilter && (
-            <Badge variant="secondary" className="gap-1 rounded-none font-mono text-xs font-normal">
+            <Badge variant="secondary" className="max-w-full gap-1 rounded-none font-mono text-xs font-normal whitespace-normal break-all">
               {t("usage.nounClient")}: {clientFilter}
-              <X
-                className="h-3 w-3 cursor-pointer opacity-70 hover:opacity-100"
-                onClick={() => setClientFilter("")}
-              />
+              <button type="button" className="inline-flex min-h-9 min-w-9 items-center justify-center opacity-70 hover:opacity-100" aria-label={`${t("usage.clearFilter")}: ${clientFilter}`} onClick={() => setClientFilter("")}>
+                <X aria-hidden="true" className="h-3 w-3" />
+              </button>
             </Badge>
           )}
           {routeFilter && (
-            <Badge variant="secondary" className="gap-1 rounded-none font-mono text-xs font-normal">
+            <Badge variant="secondary" className="max-w-full gap-1 rounded-none font-mono text-xs font-normal whitespace-normal break-all">
               {t("usage.nounRoute")}: {routeFilter}
-              <X
-                className="h-3 w-3 cursor-pointer opacity-70 hover:opacity-100"
-                onClick={() => setRouteFilter("")}
-              />
+              <button type="button" className="inline-flex min-h-9 min-w-9 items-center justify-center opacity-70 hover:opacity-100" aria-label={`${t("usage.clearFilter")}: ${routeFilter}`} onClick={() => setRouteFilter("")}>
+                <X aria-hidden="true" className="h-3 w-3" />
+              </button>
             </Badge>
           )}
           {modelFilter && (
-            <Badge variant="secondary" className="gap-1 rounded-none font-mono text-xs font-normal">
+            <Badge variant="secondary" className="max-w-full gap-1 rounded-none font-mono text-xs font-normal whitespace-normal break-all">
               {t("usage.nounModel")}: {modelFilter}
-              <X
-                className="h-3 w-3 cursor-pointer opacity-70 hover:opacity-100"
-                onClick={() => setModelFilter("")}
-              />
+              <button type="button" className="inline-flex min-h-9 min-w-9 items-center justify-center opacity-70 hover:opacity-100" aria-label={`${t("usage.clearFilter")}: ${modelFilter}`} onClick={() => setModelFilter("")}>
+                <X aria-hidden="true" className="h-3 w-3" />
+              </button>
             </Badge>
           )}
           <Button
@@ -236,7 +233,7 @@ export function UsagePage({
       </div>
 
       {/* Group tabs */}
-      <div className="flex border-b border-border">
+      <div className="flex overflow-x-auto border-b border-border">
         {groupTabs.map((g) => (
           <button
             key={g.key}
@@ -291,7 +288,8 @@ export function UsagePage({
       </div>
 
       {/* Breakdown table */}
-      <div className="border-t border-border">
+      <div className="min-w-0 overflow-x-auto border-t border-border" tabIndex={0} role="region" aria-label={groupNoun}>
+        <div className="min-w-[780px]">
         <div className="grid grid-cols-[1.4fr_90px_85px_85px_75px_90px_65px_90px] gap-2 border-b border-border py-3 text-[10.5px] font-semibold text-muted-foreground">
           <span>{groupNoun}</span>
           <span>{t("usage.reqCount")}</span>
@@ -300,7 +298,7 @@ export function UsagePage({
           <span>{t("usage.cacheRate")}</span>
           <span>{t("usage.costCol")}</span>
           <span>{t("usage.shareCol")}</span>
-          <span className="text-right">操作</span>
+          <span className="text-right">{t("keys.actionsCol")}</span>
         </div>
         {rows.length > 0 ? (
           rows.map((r) => {
@@ -332,7 +330,7 @@ export function UsagePage({
                     className="h-6 rounded-none text-xs px-1.5"
                   >
                     <Filter data-icon="inline-start" className="h-3 w-3" />
-                    {isFiltered ? "已筛选" : t("usage.filterByItem")}
+                    {isFiltered ? t("usage.activeFilter") : t("usage.filterByItem")}
                   </Button>
                 </div>
               </div>
@@ -341,6 +339,7 @@ export function UsagePage({
         ) : (
           <div className="py-8 text-center text-xs text-muted-foreground">{t("common.noData")}</div>
         )}
+        </div>
       </div>
     </div>
   )

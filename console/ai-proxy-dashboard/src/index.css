@@ -218,6 +218,71 @@
   }
 }
 
+/* The app shell owns the scrolling area, keeping navigation outside its content. */
+@media (max-width: 1023px) {
+  .lrs-header {
+    min-height: calc(3.5rem + env(safe-area-inset-top, 0px));
+    height: auto;
+    padding-top: env(safe-area-inset-top, 0px);
+    padding-right: max(1rem, env(safe-area-inset-right, 0px));
+    padding-left: max(1rem, env(safe-area-inset-left, 0px));
+  }
+
+  .lrs-mobile-nav {
+    padding-right: env(safe-area-inset-right, 0px);
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+    padding-left: env(safe-area-inset-left, 0px);
+  }
+
+  .lrs-content {
+    padding-right: env(safe-area-inset-right, 0px);
+    padding-left: env(safe-area-inset-left, 0px);
+  }
+
+  .lrs-content [data-slot="button"],
+  .lrs-content [data-slot="select-trigger"],
+  [data-slot="dialog-content"] [data-slot="button"],
+  [data-slot="dialog-content"] [data-slot="select-trigger"] {
+    min-height: 2.75rem;
+  }
+
+  .lrs-content [data-slot="button"][data-size^="icon"],
+  [data-slot="dialog-content"] [data-slot="button"][data-size^="icon"] {
+    min-width: 2.75rem;
+  }
+
+  [data-slot="dialog-content"] {
+    max-width: calc(100vw - 2rem);
+    top: calc(50% + (env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px)) / 2);
+    max-height: calc(100vh - 2rem);
+    max-height: calc(100dvh - 2rem - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px));
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+
+  [data-slot="tabs-list"][data-orientation="horizontal"] {
+    max-width: 100%;
+    height: auto;
+    overflow-x: auto;
+    justify-content: flex-start;
+  }
+
+  [data-slot="tabs-list"][data-orientation="horizontal"] [data-slot="tabs-trigger"] {
+    min-height: 2.75rem;
+    height: auto;
+  }
+
+  [data-slot="select-content"] [data-slot="select-item"],
+  [data-slot="dropdown-menu-content"] [data-slot="dropdown-menu-item"] {
+    min-height: 2.75rem;
+  }
+
+  [data-slot="table-container"] {
+    min-width: 0;
+    overscroll-behavior-x: contain;
+  }
+}
+
 .dark {
   --background: #0b1719;
   --foreground: #e6efef;

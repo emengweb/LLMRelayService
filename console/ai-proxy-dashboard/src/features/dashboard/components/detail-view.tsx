@@ -156,10 +156,10 @@ export function DetailView({
   const costRows = getCostMetricRows(usage, record.request_model, record.upstream_type)
 
   return (
-    <div className="flex h-full flex-col bg-[#fdffff]">
+    <div className="flex min-w-0 flex-col bg-card lg:h-full">
       {/* Top: status + model + channel + request_id */}
-      <div className="shrink-0 border-b border-border px-6 py-4">
-        <div className="flex items-center gap-3">
+      <div className="shrink-0 border-b border-border px-4 py-4 sm:px-6">
+        <div className="flex flex-wrap items-center gap-3 break-all">
           <span
             className="rounded-md px-2.5 py-1 font-mono text-xs font-bold"
             style={{ background: st.bg, color: st.fg }}
@@ -183,8 +183,7 @@ export function DetailView({
 
         {/* 4×2 metric grid — 首包/首Token/总耗时/生成 + 输入/输出/cache_read/cache_creation */}
         <div
-          className="mt-4 grid overflow-hidden rounded-lg border border-border bg-border"
-          style={{ gridTemplateColumns: "repeat(4, 1fr)", gap: 1 }}
+          className="mt-4 grid grid-cols-2 gap-px overflow-hidden rounded-lg border border-border bg-border sm:grid-cols-4"
         >
           <MetricCell
             label={t("detail.firstChunk")}
@@ -226,7 +225,7 @@ export function DetailView({
       <Tabs defaultValue="request" className="flex min-h-0 flex-1 flex-col">
         <TabsList
           variant="line"
-          className="shrink-0 !h-auto w-full justify-start gap-0 border-b border-border bg-transparent px-6 py-0"
+          className="shrink-0 !h-auto w-full justify-start gap-0 overflow-x-auto border-b border-border bg-transparent px-4 py-0 sm:px-6"
         >
           <TabsTrigger
             value="request"
@@ -282,7 +281,7 @@ export function DetailView({
                     <CardDescription>{t("detail.overviewDesc")}</CardDescription>
                   </CardHeader>
                   <CardContent className="pt-3">
-                    <div className="grid grid-cols-2 gap-x-4 gap-y-2 text-xs">
+                    <div className="grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)] gap-x-4 gap-y-2 break-words text-xs">
                       <div className="text-muted-foreground">{t("detail.requestId")}</div>
                       <div className="font-mono text-foreground">{record.request_id}</div>
                       <div className="text-muted-foreground">{t("detail.time")}</div>

@@ -411,7 +411,7 @@ export function ModelsPage({
               <p className="text-xs font-medium text-foreground">{t("models.openaiProtocol")}</p>
               <div className="space-y-1">
                 {["/openai/v1/chat/completions", "/openai/v1/responses", "/openai/v1/models"].map((path) => (
-                  <code key={path} className="block rounded bg-muted px-2 py-1 text-xs font-mono text-muted-foreground">
+                  <code key={path} className="block break-all rounded bg-muted px-2 py-1 text-xs font-mono text-muted-foreground">
                     {path}
                   </code>
                 ))}
@@ -421,7 +421,7 @@ export function ModelsPage({
               <p className="text-xs font-medium text-foreground">{t("models.anthropicProtocol")}</p>
               <div className="space-y-1">
                 {["/anthropic/v1/messages", "/anthropic/v1/messages/count_tokens", "/anthropic/v1/models"].map((path) => (
-                  <code key={path} className="block rounded bg-muted px-2 py-1 text-xs font-mono text-muted-foreground">
+                  <code key={path} className="block break-all rounded bg-muted px-2 py-1 text-xs font-mono text-muted-foreground">
                     {path}
                   </code>
                 ))}

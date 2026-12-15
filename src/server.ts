@@ -10,6 +10,7 @@ import { fetchModelsDevData } from './model-catalog';
 import { saveCatalogToDb } from './catalog-db';
 import { initializeTokenEstimator } from './token-estimator';
 import { runMigrations, type MigrationStatus } from './db/migrate';
+import { ensureDialectMarker } from './db/dialect-guard';
 import { getDatabaseUrl, getDbDriver, getSqliteFilePath } from './db/config';
 import postgres from 'postgres';
 import { createCorsPreflightResponse, withCorsHeaders } from './cors';
@@ -25,6 +26,10 @@ const IDLE_TIMEOUT_SECONDS = Number.parseInt(process.env.BUN_SERVER_IDLE_TIMEOUT
 
 // 初始化 token 估算器（WASM tiktoken 一次性初始化）
 initializeTokenEstimator();
+
+// A different driver is a deployment mistake, not a migration failure. Stop
+// before exposing any recovery API against the wrong database.
+ensureDialectMarker();
 
 // 1. 执行数据库迁移（不阻断服务启动，失败时记录状态）
 let migrationStatus: MigrationStatus = { state: 'success' };

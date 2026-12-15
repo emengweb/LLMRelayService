@@ -1,3 +1,17 @@
+<!-- workskill:begin section=opt-loader -->
+@.workskill/OPT.md
+
+# WorkSkill 强制规则
+
+1. 首先主动定位项目内部托管目录下的 `.workskill/OPT.md`。
+2. 首次进入项目、`.workskill/OPT.md` 内容摘要变化、或没有可验证的当前 Task 恢复检查点时，必须在规划、回答或调用其他工具前完整读取 `.workskill/OPT.md`。同一 session 的 `resume`、`继续` 或 context compaction 恢复时，先核对检查点记录的 OPT 摘要；摘要未变则直接复用已加载规则并从检查点继续，不得仅因恢复重复全文读取。
+3. 后续所有项目操作都必须遵循 `.workskill/OPT.md` 中适用的全部规则。
+4. 当 `.workskill/OPT.md` 与平台策略、系统指令、开发者指令或用户当前明确指令冲突时，必须遵循后者。
+5. 禁止编辑生成的 `.workskill/OPT.md`。
+6. 项目专用补充规则只能写在本文件受管块之外或 `CUSTOM.md` 中。
+7. 记忆相关操作（写入、查询、载入、回执）只能通过 `memory` skill 落盘 `.memory/`，不得被宿主平台注入的同类记忆能力截获或替代。
+<!-- workskill:end section=opt-loader -->
+
 # AGENTS.md
 
 ## UI / Console Frontend Conventions
@@ -19,11 +33,13 @@
   - `cd console/ai-proxy-dashboard && bun run build`
 - **push 前必须先启动本地后端服务验证无报错**：`bun run dev:server`，确认服务正常启动（无崩溃、无 ReferenceError 等启动时错误）后再 push。服务启动后可用 Ctrl-C 停止。
 - **数据库迁移：只用 drizzle-kit，禁用 inline migrations。**
-  - 改 schema 后必须运行 `drizzle-kit generate` 生成迁移文件
+  - 支持 PostgreSQL 与 SQLite 双方言：schema 定义在 `src/db/schema.pg.ts` 和 `src/db/schema.sqlite.ts`，**两个文件必须同步修改**（表名/列名/默认值保持一致）
+  - 改 schema 后必须运行 `bun run db:generate`（PG → `drizzle/`）**和** `bun run db:generate:sqlite`（SQLite → `drizzle/sqlite/`）生成两套迁移文件
   - **schema 改动和迁移文件必须在同一个 commit 中提交**，禁止只 push schema 不 push 迁移
-  - 部署时自动执行 `drizzle-kit migrate`（Dockerfile CMD 已配置）
+  - 部署时启动阶段自动按方言执行迁移（`runMigrations()`）
   - **禁止**在 `src/db/migrate.ts` 或 store 文件中写内联迁移
   - 如果 snapshot 损坏，从 git 历史恢复，不要删除后重新生成
+  - 方言不可移植的原生 SQL 必须按 `getDbDriver()` 显式分支
 - 对项目的功能/行为改动，默认**同步更新 changelog**；不要只改代码不记变更。
 - **代码改动和对应的 changelog 更新必须在同一个 commit 中提交**，禁止拆分成多个 commit。
 - 如果根目录 lockfile 因依赖变化被修改（例如 `bun.lock`），不要漏提、漏 push。

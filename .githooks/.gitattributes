@@ -1,0 +1,2 @@
+pre-push text eol=lf
+post-merge text eol=lf

@@ -182,8 +182,19 @@ data/
 
 # Personal test scripts (not for public distribution)
 scripts/
+# Keep the bundled, tracked OpenAPI client, not personal test scripts.
+!/.agents/skills/llmrelayservice-openapi/scripts/
+/.agents/skills/llmrelayservice-openapi/scripts/*
+!/.agents/skills/llmrelayservice-openapi/scripts/lrs_openapi.py
 
 .idea
 # Local agent / hook config (not for distribution)
 .claude/
 .github/hooks/
+/.tasks/
+/.workskill/
+/.memory/
+/.gstack/
+/CUSTOM.md
+/.vendor/workskill/browser-lifecycle-runtime/
+.codegraph/

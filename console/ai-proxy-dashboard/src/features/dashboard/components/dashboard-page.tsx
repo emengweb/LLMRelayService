@@ -165,7 +165,7 @@ export function DashboardPage({
         {stats5.map((s, i) => (
           <div
             key={s.label}
-            className="border-border px-7 py-6 [&:not(:last-child)]:border-r max-sm:[&:nth-child(2n)]:border-r-0 sm:max-xl:[&:nth-child(3n)]:border-r-0"
+            className="min-w-0 break-words border-border px-4 py-5 sm:px-7 sm:py-6 [&:not(:last-child)]:border-r max-sm:[&:nth-child(2n)]:border-r-0 sm:max-xl:[&:nth-child(3n)]:border-r-0"
             style={{ borderRightWidth: i === stats5.length - 1 ? 0 : undefined }}
           >
             <div className="text-xs text-muted-foreground">{s.label}</div>
@@ -183,7 +183,7 @@ export function DashboardPage({
       {/* ── Body ── */}
       <div className="grid min-h-0 flex-1 grid-cols-1 xl:grid-cols-[1.6fr_1fr]">
         {/* Left: trend + live feed */}
-        <div className="flex min-h-0 flex-col gap-5 border-b border-border p-6 xl:border-b-0 xl:border-r xl:p-7">
+          <div className="flex min-h-0 min-w-0 flex-col gap-5 border-b border-border p-4 sm:p-6 xl:border-b-0 xl:border-r xl:p-7">
           {/* Trend */}
           <div>
             <div className="mb-4 flex items-baseline justify-between">
@@ -223,7 +223,7 @@ export function DashboardPage({
                     key={r.request_id}
                     type="button"
                     onClick={onNavigateToLogs}
-                    className="flex w-full items-center gap-3.5 border-b border-border/60 py-3 text-left last:border-0 hover:bg-accent/40"
+                    className="flex w-full min-w-0 items-center gap-2 border-b border-border/60 py-3 text-left last:border-0 hover:bg-accent/40 sm:gap-3.5"
                   >
                     <span className="w-[58px] shrink-0 font-mono text-[11px] text-muted-foreground">
                       {formatTime(r.created_at)}

@@ -77,6 +77,11 @@ import type { GatewayFailoverPolicyPayload, ModelAlias, ModelFallbackMode, Provi
 import type { TestProviderResult } from "@/features/dashboard/api"
 import type { RouteTab } from "@/features/dashboard/hooks/use-hash-route"
 
+import { attachMenu, format, issues, merge, findProvider, type Target } from "./route-helper"
+import { RelaySettings } from "./relay-settings"
+import { RouteOverlap } from "./route-overlap"
+import type { GatewayFailoverPolicy } from "../types"
+
 const EMPTY_FORM = {
   alias: "",
   targets: [] as RouteTargetDraft[],
@@ -100,6 +105,7 @@ function createTargetDraft(provider = "", model = ""): RouteTargetDraft {
 }
 
 type FailoverFormState = {
+  recovery: GatewayFailoverPolicy
   enabled: boolean
   retryAttempts: string
   modelFallbackMode: ModelFallbackMode
@@ -173,7 +179,7 @@ function getAliasRoute(alias: ModelAlias, providers: ProviderInfo[], source: Rou
 }
 
 function getAliasRoutes(alias: ModelAlias, providers: ProviderInfo[], source: RouteMapRoute["source"] = "alias"): RouteMapRoute[] {
-  return getAliasTargets(alias).map((target) => getAliasRoute(alias, providers, source, target))
+  return getAliasTargets(alias).filter(target => findProvider(providers, target.provider)?.enabled).map((target) => getAliasRoute(alias, providers, source, target))
 }
 
 function isAliasRoutable(alias: ModelAlias, providers: ProviderInfo[]): boolean {
@@ -250,7 +256,7 @@ function buildRouteMapEntries(
     const aliasRoutes = alias ? getAliasRoutes(alias, providers).filter((route) => route.type === requestType) : []
     const matchedAlias = aliasRoutes.length > 0 ? alias : undefined
     const modelRoutes = getModelRoutes(providers, requestModel, requestType)
-    const primaryRoutes = matchedAlias ? aliasRoutes : modelRoutes.slice(0, 1)
+    const primaryRoutes = (matchedAlias ? aliasRoutes : modelRoutes).slice(0, 1)
     const customRoutes = policy?.enabled === false
       ? []
       : (customFallbacksByModel.get(requestModel) ?? []).flatMap((target) => resolveFallbackTarget(target, routableAliases, providers, requestType))
@@ -262,7 +268,8 @@ function buildRouteMapEntries(
         ? matchedAlias ? primaryRoutes : modelRoutes
         : []
     const seenRoutes = new Set(primaryRoutes.map(getRouteIdentity))
-    const fallbackRoutes = [...customRoutes, ...sitePolicyRoutes]
+    const aliasBackups = policy?.enabled ? aliasRoutes.slice(1) : []
+    const fallbackRoutes = [...aliasBackups, ...customRoutes, ...sitePolicyRoutes]
       .filter((route) => {
         const routeIdentity = getRouteIdentity(route)
         if (seenRoutes.has(routeIdentity)) return false
@@ -284,6 +291,15 @@ function buildRouteMapEntries(
 
 function toFailoverForm(policy: GatewayFailoverPolicyPayload): FailoverFormState {
   return {
+    recovery: {
+      enabled: policy.enabled, retryAttempts: policy.retryAttempts, maxFallbackAttempts: policy.maxFallbackAttempts,
+      modelFallbackMode: policy.modelFallbackMode, customModelFallbacks: policy.customModelFallbacks,
+      retryOnTimeout: policy.retryOnTimeout, retryOnNetworkError: policy.retryOnNetworkError,
+      retryOnStatusCodes: policy.retryOnStatusCodes, retryOnStatusRanges: policy.retryOnStatusRanges,
+      smartFailover: policy.smartFailover ?? false, maxTotalAttempts: policy.maxTotalAttempts ?? 8,
+      firstProgressTimeoutMs: policy.firstProgressTimeoutMs ?? 45000, totalTimeoutMs: policy.totalTimeoutMs ?? 120000,
+      errorActions: policy.errorActions ?? {}, customErrorRules: policy.customErrorRules ?? [],
+    },
     enabled: policy.enabled,
     retryAttempts: String(policy.retryAttempts),
     modelFallbackMode: policy.modelFallbackMode,
@@ -605,7 +621,7 @@ function GlobalFailoverEditor({
   const { t } = useTranslation()
   return (
     <>
-      <div className="flex items-center gap-2.5 border-b border-border px-7 py-4">
+      <div className="flex flex-wrap items-center gap-2.5 border-b border-border px-4 sm:px-7 py-4">
         <span className="text-[15px] font-extrabold">{t("routes.failoverGlobalTitle")}</span>
         <span className="rounded-md bg-accent px-2 py-0.5 text-[10.5px] font-semibold text-accent-foreground">
           {t("routes.failoverGlobalChip")}
@@ -618,13 +634,13 @@ function GlobalFailoverEditor({
         </span>
       </div>
 
-      <div className="flex-1 overflow-auto px-7 py-6">
+      <div className="flex-1 overflow-auto px-4 sm:px-7 py-6">
         {/* 匹配顺序说明 */}
         <div className="mb-6 rounded-lg border border-border/60 bg-accent/20 p-4">
           <div className="mb-3 text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
             {t("routes.failoverMatchOrderTitle")}
           </div>
-          <div className="flex items-center gap-3">
+          <div className="flex flex-wrap items-center gap-2">
             <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-accent text-[11px] font-bold text-muted-foreground">
               1
             </div>
@@ -667,7 +683,7 @@ function GlobalFailoverEditor({
               </SelectTrigger>
               <SelectContent>
                 <SelectGroup>
-                  <SelectItem value="none">{t("routes.failoverModeDisabled")}</SelectItem>
+                  <SelectItem value="disabled">{t("routes.failoverModeDisabled")}</SelectItem>
                   <SelectItem value="same_model">{t("routes.failoverModeSameModel")}</SelectItem>
                   <SelectItem value="any_model">{t("routes.failoverModeAnyModel")}</SelectItem>
                 </SelectGroup>
@@ -737,6 +753,9 @@ function GlobalFailoverEditor({
           </Field>
         </FieldGroup>
 
+        <RelaySettings policy={failoverForm.recovery} onChange={(patch) => setFailoverForm((prev) => prev
+          ? { ...prev, recovery: { ...prev.recovery, ...patch } } : prev)} />
+
         {/* 两种写法 hint */}
         <div className="mt-6 rounded-lg border border-border/60 bg-muted/30 p-4">
           <div className="mb-2.5 text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
@@ -755,7 +774,7 @@ function GlobalFailoverEditor({
         </div>
       </div>
 
-      <div className="flex items-center gap-3 border-t border-border bg-card/60 px-7 py-3">
+      <div className="sticky bottom-0 z-10 flex flex-wrap items-center gap-3 border-t border-border bg-card px-4 sm:px-7 py-3">
         {failoverError ? <p className="text-sm text-destructive">{failoverError}</p> : null}
         {failoverFeedback ? <span className="text-[12px] text-muted-foreground">{failoverFeedback}</span> : null}
         <Button
@@ -774,6 +793,7 @@ function GlobalFailoverEditor({
 }
 
 function CustomFallbackEditor({
+  providers,
   index,
   rule,
   updateCustomFallbackRule,
@@ -783,6 +803,7 @@ function CustomFallbackEditor({
   failoverError,
   failoverFeedback,
 }: {
+  providers: ProviderInfo[]
   index: number
   rule: { model: string; fallbacksText: string } | undefined
   updateCustomFallbackRule: (index: number, patch: Partial<{ model: string; fallbacksText: string }>) => void
@@ -792,13 +813,19 @@ function CustomFallbackEditor({
   failoverError: string
   failoverFeedback: string
 }) {
-  const { t } = useTranslation()
+  const { t, i18n } = useTranslation()
+  const english = i18n.language.startsWith("en")
+  const textarea = React.useRef<HTMLTextAreaElement>(null)
+  const insert = React.useEffectEvent((fallbacksText: string) => updateCustomFallbackRule(index, { fallbacksText }))
+  useEffect(() => {
+    if (textarea.current) return attachMenu(textarea.current, providers, (value) => insert(value), english)
+  }, [providers, index, english])
   if (!rule) return null
   return (
     <>
-      <div className="flex items-center gap-2.5 border-b border-border px-7 py-4">
+      <div className="flex flex-wrap items-center gap-2.5 border-b border-border px-4 sm:px-7 py-4">
         <span className="text-[15px] font-extrabold">{t("routes.failoverCustomRuleTitle")}</span>
-        <span className="font-mono text-[11px] text-muted-foreground">{rule.model || `规则 ${index + 1}`}</span>
+        <span className="font-mono text-[11px] text-muted-foreground">{rule.model || `${english ? "Rule" : "规则"} ${index + 1}`}</span>
         <Button
           type="button"
           variant="ghost"
@@ -811,7 +838,7 @@ function CustomFallbackEditor({
         </Button>
       </div>
 
-      <div className="flex-1 overflow-auto px-7 py-6">
+      <div className="flex-1 overflow-auto px-4 sm:px-7 py-6">
         <FieldGroup className="gap-5">
           <Field>
             <FieldLabel>{t("routes.failoverCustomRequestModel")}</FieldLabel>
@@ -826,7 +853,8 @@ function CustomFallbackEditor({
           <Field>
             <FieldLabel>{t("routes.failoverCustomFallbackModels")}</FieldLabel>
             <FieldDescription>{t("routes.failoverCustomFallbackHint")}</FieldDescription>
-            <Textarea
+            {issues(rule.fallbacksText, providers, english) && <small role="status">{issues(rule.fallbacksText, providers, english)}</small>}
+            <Textarea ref={textarea}
               className="font-mono text-sm"
               placeholder={t("routes.failoverCustomFallbackPlaceholder")}
               rows={5}
@@ -837,7 +865,7 @@ function CustomFallbackEditor({
         </FieldGroup>
       </div>
 
-      <div className="flex items-center gap-3 border-t border-border bg-card/60 px-7 py-3">
+      <div className="sticky bottom-0 z-10 flex flex-wrap items-center gap-3 border-t border-border bg-card px-4 sm:px-7 py-3">
         {failoverError ? <p className="text-sm text-destructive">{failoverError}</p> : null}
         {failoverFeedback ? <span className="text-[12px] text-muted-foreground">{failoverFeedback}</span> : null}
         <Button
@@ -868,6 +896,8 @@ export function RoutesPage({
   const [aliases, setAliases] = useState<ModelAlias[] | null>(null)
   const [providers, setProviders] = useState<ProviderInfo[]>([])
   const [failoverPolicy, setFailoverPolicy] = useState<GatewayFailoverPolicyPayload | null>(null)
+  const [undo, setUndo] = useState<{ before: FailoverFormState; after: FailoverFormState } | null>(null)
+  const [copyStatus, setCopyStatus] = useState("")
   const [failoverForm, setFailoverForm] = useState<FailoverFormState | null>(null)
   const [error, setError] = useState("")
   const [failoverError, setFailoverError] = useState("")
@@ -883,6 +913,8 @@ export function RoutesPage({
   const [submitError, setSubmitError] = useState("")
   const [aliasFeedback, setAliasFeedback] = useState("")
 
+  const [showRule, setShowRule] = useState(false)
+  const english = i18n.language.startsWith("en")
   const [selectedRuleIndex, setSelectedRuleIndex] = useState<number | null>(null)
 
   const [deletingId, setDeletingId] = useState<number | null>(null)
@@ -1065,6 +1097,7 @@ export function RoutesPage({
         t,
       )
       const next = await updateGatewayFailoverPolicy({
+        ...failoverForm.recovery,
         enabled: failoverForm.enabled,
         retryAttempts,
         modelFallbackMode: failoverForm.modelFallbackMode,
@@ -1072,7 +1105,7 @@ export function RoutesPage({
         customModelFallbacks,
         retryOnTimeout: failoverForm.retryOnTimeout,
         retryOnNetworkError: failoverForm.retryOnNetworkError,
-        retryOnStatusCodes: failoverForm.retryOn429 ? [408, 429] : [408],
+        retryOnStatusCodes: [...failoverForm.recovery.retryOnStatusCodes.filter(code => code !== 429), ...(failoverForm.retryOn429 ? [429] : [])],
         retryOnStatusRanges: failoverForm.retryOn5xx ? ["5xx"] : [],
       })
       setFailoverPolicy(next)
@@ -1119,6 +1152,53 @@ export function RoutesPage({
       : current)
   }
 
+  async function copyTargets(targets: Target[]) {
+    try {
+      const text = format(targets, providers, english)
+      try {
+        await navigator.clipboard.writeText(text)
+        setCopyStatus(english ? `Copied ${targets.length} targets` : `已复制 ${targets.length} 条`)
+        window.setTimeout(() => setCopyStatus(""), 2200)
+      } catch {
+        window.prompt(english ? "Copy manually" : "请手动复制", text)
+      }
+    } catch (err) {
+      window.alert(String(err))
+    }
+  }
+
+  function generateFallback(replace: boolean) {
+    if (!failoverForm || !failoverPolicy || savingFailover) return
+    const model = draft.alias.trim()
+    if (!model) return window.alert(english ? "Enter an alias first" : "请先填写别名")
+    try {
+      const source = format(draft.targets, providers, english)
+      const rules = [...failoverForm.customModelFallbacks]
+      const matches = rules.filter(rule => rule.model.trim() === model)
+      if (matches.length > 1) return window.alert(english ? "Multiple rules have the same name" : "存在多个同名回退规则")
+      const index = matches.length ? rules.indexOf(matches[0]) : rules.length
+      const old = rules[index]?.fallbacksText ?? ""
+      const fallbacksText = replace ? merge("", source) : merge(old, source, providers)
+      const limits = failoverPolicy.limits
+      if (index >= limits.customModelFallbackRules.max || new Set(fallbacksText.split(/[,\n]/).map(s => s.trim()).filter(Boolean)).size > limits.customModelFallbacksPerRule.max) {
+        return window.alert(english ? "Fallback rule limit exceeded" : "超出回退规则数量限制")
+      }
+      if (replace && old && !window.confirm(`${english ? `Replace fallbacks for ${model}?` : `替换 ${model} 的回退内容？`}
+${fallbacksText}`)) return
+      rules[index] = { model, fallbacksText }
+      const after = { ...failoverForm, customModelFallbacks: rules }
+      setUndo({ before: failoverForm, after })
+      setFailoverForm(after)
+      setSelectedRuleIndex(index)
+      setShowRule(true)
+      setFailoverError("")
+      setFailoverFeedback(english ? "Draft only. Existing route targets are not retried as fallbacks." : "草稿未保存。与路由重复的目标不会再次尝试。")
+      onTabChange?.("failover")
+    } catch (err) {
+      window.alert(String(err))
+    }
+  }
+
   const failoverModeLabel = failoverForm?.modelFallbackMode === "any_model"
     ? t("routes.failoverModeAnyModel")
     : failoverForm?.modelFallbackMode === "same_model"
@@ -1128,11 +1208,11 @@ export function RoutesPage({
   return (
     <div className="flex flex-1 flex-col gap-4">
       {/* Tabs + actions */}
-      <Tabs value={activeTab} onValueChange={(value) => onTabChange?.(value as RouteTab)} className="flex flex-1 flex-col gap-4">
+      <Tabs data-native-route-helper="true" value={activeTab} onValueChange={(value) => onTabChange?.(value as RouteTab)} className="flex flex-1 flex-col gap-4">
         <div className="flex items-center justify-between border-b border-border">
           <TabsList
             variant="line"
-            className="!h-auto w-auto flex-1 gap-0 justify-start overflow-x-auto border-none bg-transparent px-8 py-0"
+            className="!h-auto w-auto flex-1 gap-0 justify-start overflow-x-auto border-none bg-transparent px-2 sm:px-8 py-0"
           >
             {(
               [
@@ -1146,7 +1226,7 @@ export function RoutesPage({
                 value={value}
                 className={cn(
                   "h-auto flex-none px-0.5 py-[13px] text-[13px] font-medium text-muted-foreground after:bottom-0 data-[state=active]:font-bold data-[state=active]:text-foreground",
-                  i < arr.length - 1 && "mr-[26px]",
+                  i < arr.length - 1 && "mr-3 sm:mr-[26px]",
                 )}
                 style={{ "--tabs-line-color": "var(--primary)", "--tabs-line-bottom": "0px" } as React.CSSProperties}
               >
@@ -1154,7 +1234,7 @@ export function RoutesPage({
               </TabsTrigger>
             ))}
           </TabsList>
-          <div className="flex items-center gap-2 pr-4">
+          <div className="flex items-center gap-2 pr-1 sm:pr-4">
             <Button
               type="button"
               variant="outline"
@@ -1163,14 +1243,14 @@ export function RoutesPage({
               disabled={loading}
             >
               <RefreshCw className={loading ? "animate-spin" : ""} />
-              {t("common.refresh")}
+              <span className="max-sm:sr-only">{t("common.refresh")}</span>
             </Button>
           </div>
         </div>
 
         {error ? <p className="text-sm text-destructive">{error}</p> : null}
 
-        <TabsContent value="failover" className="mt-0 flex-1">
+        <TabsContent value="failover" className="mt-0 min-w-0 flex-1">
           {!failoverForm || !failoverPolicy ? (
             <div className="space-y-2 p-6">
               <Skeleton className="h-10 w-full" />
@@ -1178,9 +1258,9 @@ export function RoutesPage({
               <Skeleton className="h-10 w-full" />
             </div>
           ) : (
-            <div className="grid min-h-[calc(100vh-12rem)] flex-1 grid-cols-1 overflow-hidden lg:grid-cols-[1fr_1.15fr]">
+            <div className="grid min-w-0 min-h-[calc(100dvh-12rem)] flex-1 grid-cols-1 overflow-hidden lg:grid-cols-[1fr_1.15fr]">
               {/* Rule list */}
-              <div className="flex min-h-0 flex-col border-b border-border lg:border-b-0 lg:border-r">
+              <div className={cn("flex min-h-0 min-w-0 flex-col border-b border-border lg:border-b-0 lg:border-r [overflow-wrap:anywhere]", (showRule) && "max-lg:hidden")}>
                 <div className="flex items-center justify-between gap-2 border-b border-border px-5 py-3">
                   <span className="text-[13px] text-muted-foreground">
                     {t("routes.failoverSidebarCount", { count: failoverForm.customModelFallbacks.length })}
@@ -1202,6 +1282,7 @@ export function RoutesPage({
                       onClick={() => {
                         addCustomFallbackRule()
                         setSelectedRuleIndex(failoverForm.customModelFallbacks.length)
+                        setShowRule(true)
                       }}
                       disabled={failoverForm.customModelFallbacks.length >= failoverPolicy.limits.customModelFallbackRules.max}
                     >
@@ -1214,7 +1295,7 @@ export function RoutesPage({
                   {/* Global rule card */}
                   <button
                     type="button"
-                    onClick={() => setSelectedRuleIndex(null)}
+                    onClick={() => { setSelectedRuleIndex(null); setShowRule(true) }}
                     className={cn(
                       "block w-full border-b border-l-[3px] border-border/60 px-5 py-4 text-left transition-colors",
                       selectedRuleIndex === null ? "border-l-primary bg-accent/50" : "border-l-transparent hover:bg-accent/30",
@@ -1254,7 +1335,7 @@ export function RoutesPage({
                         <button
                           type="button"
                           key={index}
-                          onClick={() => setSelectedRuleIndex(index)}
+                          onClick={() => { setSelectedRuleIndex(index); setShowRule(true) }}
                           className={cn(
                             "block w-full border-b border-l-[3px] border-border/60 px-5 py-4 text-left transition-colors",
                             selected ? "border-l-primary bg-accent/50" : "border-l-transparent hover:bg-accent/30",
@@ -1262,7 +1343,7 @@ export function RoutesPage({
                         >
                           <div className="flex items-center gap-2.5">
                             <span className="font-mono text-[13.5px] font-bold">
-                              {rule.model || `规则 ${index + 1}`}
+                              {rule.model || `${english ? "Rule" : "规则"} ${index + 1}`}
                             </span>
                             <span className="rounded-md bg-muted px-2 py-0.5 text-[10.5px] font-semibold text-muted-foreground">
                               {t("routes.failoverCustomTitle")}
@@ -1291,8 +1372,15 @@ export function RoutesPage({
               </div>
 
               {/* Editor pane */}
-              <div className="flex min-h-0 flex-col overflow-auto">
+              <div className={cn("flex min-h-0 min-w-0 flex-col overflow-auto [overflow-wrap:anywhere]", !showRule && "max-lg:hidden")}>
+                <Button variant="ghost" className="h-11 justify-start lg:hidden" onClick={() => setShowRule(false)}>← {english ? "All rules" : "全部规则"}</Button>
                 {selectedRuleIndex === null ? (
+                  <>
+                  <RouteOverlap aliases={aliases ?? []} providers={providers} rules={failoverForm.customModelFallbacks} disabled={savingFailover} onApply={(customModelFallbacks) => {
+                    const after = { ...failoverForm, customModelFallbacks }
+                    setUndo({before: failoverForm, after}); setFailoverForm(after); setFailoverFeedback("")
+                  }} />
+                  {undo && undo.after === failoverForm && <Button variant="outline" onClick={() => {setFailoverForm(undo.before);setUndo(null)}}>{i18n.language.startsWith("en") ? "Undo draft change" : "撤销草稿更改"}</Button>}
                   <GlobalFailoverEditor
                     failoverForm={failoverForm}
                     failoverPolicy={failoverPolicy}
@@ -1304,8 +1392,20 @@ export function RoutesPage({
                     failoverModeLabel={failoverModeLabel}
                     i18nLanguage={i18n.language}
                   />
+                  </>
                 ) : (
+                  <>
+                  {undo && undo.after === failoverForm && (
+                    <Button variant="outline" size="xs" disabled={savingFailover} onClick={() => {
+                      setFailoverForm(undo.before)
+                      setSelectedRuleIndex(null)
+                      setFailoverFeedback("")
+                      setUndo(null)
+                    }}>{english ? "Undo" : "撤销生成"}</Button>
+                  )}
                   <CustomFallbackEditor
+                    providers={providers}
+                    key={selectedRuleIndex}
                     index={selectedRuleIndex}
                     rule={failoverForm.customModelFallbacks[selectedRuleIndex]}
                     updateCustomFallbackRule={updateCustomFallbackRule}
@@ -1318,14 +1418,15 @@ export function RoutesPage({
                     failoverError={failoverError}
                     failoverFeedback={failoverFeedback}
                   />
+                  </>
                 )}
               </div>
             </div>
           )}
         </TabsContent>
 
-        <TabsContent value="map" className="mt-0 flex-1">
-          <div className="flex items-center gap-2.5 border-b border-border px-5 py-3">
+        <TabsContent value="map" className="mt-0 min-w-0 flex-1">
+          <div className="flex flex-wrap items-center gap-2.5 border-b border-border px-5 py-3">
             <MapIcon className="h-4 w-4 text-muted-foreground" />
             <span className="text-[13px] font-semibold">{t("routes.routeMapTitle")}</span>
             <span className="text-[13px] text-muted-foreground">—</span>
@@ -1399,7 +1500,8 @@ export function RoutesPage({
           )}
         </TabsContent>
 
-        <TabsContent value="aliases" className="mt-0 flex-1">
+        {copyStatus && <div role="status" className="fixed bottom-5 left-1/2 z-50 rounded-md bg-primary px-4 py-2 text-primary-foreground">{copyStatus}</div>}
+        <TabsContent value="aliases" className="mt-0 min-w-0 flex-1">
           {aliases === null ? (
             <div className="space-y-2 p-6">
               <Skeleton className="h-10 w-full" />
@@ -1407,9 +1509,9 @@ export function RoutesPage({
               <Skeleton className="h-10 w-full" />
             </div>
           ) : (
-            <div className="grid min-h-[calc(100vh-12rem)] flex-1 grid-cols-1 overflow-hidden lg:grid-cols-[1fr_1.05fr]">
+            <div className="grid min-w-0 min-h-[calc(100dvh-12rem)] flex-1 grid-cols-1 overflow-hidden lg:grid-cols-[1fr_1.05fr]">
               {/* Alias list */}
-              <div className="flex min-h-0 flex-col border-b border-border lg:border-b-0 lg:border-r">
+              <div className={cn("flex min-h-0 min-w-0 flex-col border-b border-border lg:border-b-0 lg:border-r [overflow-wrap:anywhere]", (editTarget || creatingAlias) && "max-lg:hidden")}>
                 <div className="flex items-center justify-between gap-2 border-b border-border px-5 py-3">
                   <span className="text-[13px] text-muted-foreground">
                     {hasAliases
@@ -1431,15 +1533,15 @@ export function RoutesPage({
                   ) : (
                     aliases.map((alias) => {
                       const selected = editTarget?.id === alias.id
-                      const targets = getAliasTargets(alias)
+                      const targets = getAliasTargets(alias).map(target => ({ ...target, provider: findProvider(providers, target.provider)?.channelName ?? target.provider }))
                       const primary = targets[0]
                       const fallbacks = targets.slice(1)
                       const testResult = testResults.get(alias.id)
                       const okTest = testResult && testResult !== "loading" ? testResult : null
                       return (
+                        <div key={alias.id} className="group relative max-lg:[&>button:first-child]:pr-20">
                         <button
                           type="button"
-                          key={alias.id}
                           onClick={() => openEdit(alias)}
                           className={cn(
                             "block w-full border-b border-l-[3px] border-border/60 px-5 py-4 text-left transition-colors",
@@ -1490,6 +1592,8 @@ export function RoutesPage({
                             <AliasStatus alias={alias} providers={providers} />
                           </div>
                         </button>
+                        <Button type="button" size="xs" variant="outline" className="absolute right-2 top-2 lg:opacity-0 group-hover:opacity-100 focus:opacity-100 max-lg:min-h-10" onClick={() => copyTargets(targets)}>{english ? "Copy" : "复制"}</Button>
+                        </div>
                       )
                     })
                   )}
@@ -1497,7 +1601,8 @@ export function RoutesPage({
               </div>
 
               {/* Edit pane */}
-              <div className="flex min-h-0 flex-col overflow-auto">
+              <div className={cn("flex min-h-0 min-w-0 flex-col overflow-auto [overflow-wrap:anywhere]", !editTarget && !creatingAlias && "max-lg:hidden")}>
+                <Button variant="ghost" className="h-11 justify-start lg:hidden" onClick={closeAliasPane}>← {english ? "All aliases" : "全部路由"}</Button>
                 {!editTarget && !creatingAlias ? (
                   <div className="flex h-full flex-col items-center justify-center gap-3 px-8 py-12 text-center">
                     <GitFork className="h-10 w-10 text-muted-foreground/40" />
@@ -1510,7 +1615,7 @@ export function RoutesPage({
                   </div>
                 ) : (
                   <>
-                    <div className="flex items-center gap-2.5 border-b border-border px-7 py-4">
+                    <div className="flex flex-wrap items-center gap-2.5 border-b border-border px-4 sm:px-7 py-4">
                       <span className="text-[15px] font-extrabold">
                         {editTarget ? t("routes.aliasEditTitle") : t("routes.aliasCreateTitle")}
                       </span>
@@ -1543,7 +1648,12 @@ export function RoutesPage({
                         </Button>
                       </div>
                     </div>
-                    <div className="flex-1 overflow-auto px-7 py-6">
+                    <div className="flex-1 overflow-auto px-4 sm:px-7 py-6">
+                      <div className="sticky top-0 z-10 mb-3 flex flex-wrap gap-2 bg-card py-1">
+                        <Button size="xs" variant="outline" onClick={() => copyTargets(draft.targets)}>{english ? "Copy targets" : "复制配置"}</Button>
+                        <Button size="xs" disabled={savingFailover} onClick={() => generateFallback(false)}>{english ? "Add to fallback" : "生成 / 追加回退"}</Button>
+                        <Button size="xs" variant="outline" disabled={savingFailover} onClick={() => generateFallback(true)}>{english ? "Replace fallback" : "替换回退"}</Button>
+                      </div>
                       <AliasForm
                         draft={draft}
                         providers={providers}
@@ -1553,7 +1663,7 @@ export function RoutesPage({
                         <p className="mt-4 text-sm text-destructive">{submitError}</p>
                       ) : null}
                     </div>
-                    <div className="flex items-center gap-3 border-t border-border bg-card/60 px-7 py-3">
+                    <div className="sticky bottom-0 z-10 flex flex-wrap items-center gap-3 border-t border-border bg-card px-4 sm:px-7 py-3">
                       {editTarget ? (
                         <div className="flex items-center gap-2.5">
                           <Switch
