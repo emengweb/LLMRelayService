@@ -151,7 +151,7 @@ export function App() {
   }
 
   return (
-    <div className="flex h-screen h-dvh flex-col overflow-hidden bg-card text-foreground">
+    <div className="lrs-app-shell flex h-screen h-dvh flex-col overflow-hidden bg-card text-foreground">
       <NavBar
         activePage={activePage}
         onNavigate={(page) => navigate({ page })}
