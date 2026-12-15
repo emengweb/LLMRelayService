@@ -154,6 +154,9 @@ describe('relay response inspection', () => {
   });
 
   it('classifies structured JSON error fields without scanning a normal response or an echoed document', async () => {
+    const nested = await inspectResponse(Response.json({ status: 429, error: { code: 'insufficient_quota' } }), policy(), signal);
+    expect(nested.failure).toMatchObject({ kind: 'quota', status: 429 });
+    await nested.response.text();
     const embedded = Response.json({ error: { code: 'insufficient_quota' } });
     const embeddedResult = await inspectResponse(embedded, policy(), signal);
     expect(embeddedResult.failure?.kind).toBe('quota');

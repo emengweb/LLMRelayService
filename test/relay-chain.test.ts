@@ -255,6 +255,27 @@ describe('smart relay before the first write', () => {
     expect(requestLog[requestLog.length - 1]?.channel).toBe('cool-c');
   });
 
+  it('counts the first backup against the switch budget when the primary is cooling', async () => {
+    useProviders('cool-primary', 'cool-backup', 'cool-over-budget');
+    loadFailoverPolicyForTest({ smartFailover: true, retryAttempts: 0, maxFallbackAttempts: 1 });
+    replies.push(() => httpError(429), () => httpError(503), () => ok());
+    const limited = await request({ path: '/providers/cool-primary/v1/chat/completions' });
+    await limited.text();
+    const response = await request();
+    expect(response.status).toBe(503);
+    await response.text();
+    expect(calledChannels()).toEqual(['cool-primary', 'cool-backup']);
+  });
+
+  it('starts the stream progress deadline before the upstream sends headers', async () => {
+    useProviders('slow-headers', 'fast-headers');
+    loadFailoverPolicyForTest({ smartFailover: true, retryAttempts: 0, firstProgressTimeoutMs: 100 });
+    replies.push(async () => { await Bun.sleep(350); return ok(); }, () => ok());
+    const response = await request({ stream: true });
+    await response.text();
+    expect(calledChannels()).toEqual(['slow-headers', 'fast-headers']);
+  });
+
   it('publishes a retry cooldown before the next queued same-route retry can start', async () => {
     useProviders('slot-a', 'slot-b');
     loadFailoverPolicyForTest({ smartFailover: true, retryAttempts: 1, maxFallbackAttempts: 1 });

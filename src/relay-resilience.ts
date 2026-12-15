@@ -12,13 +12,10 @@ const MAX_PEEK_CHUNKS = 512;
 type Inspection = { response: Response; failure?: RelayFailure };
 
 function mayBeErrorJson(text: string): boolean {
+  // JSON key order is not significant. Only short-circuit on a non-object
+  // or a known output field; all other objects are bounded by time and bytes.
   const trimmed = text.trimStart();
-  if (!trimmed) return true;
-  if (!trimmed.startsWith('{')) return false;
-  const key = /^\{\s*"([^"]*)/.exec(trimmed)?.[1] ?? '';
-  if (!['error', 'type', 'object'].some((field) => field.startsWith(key))) return false;
-  const type = /^\{\s*"(?:type|object)"\s*:\s*"([^"]*)/.exec(trimmed)?.[1];
-  return type === undefined || 'error'.startsWith(type);
+  return !trimmed || (trimmed.startsWith('{') && !/^\{\s*"(?:choices|content|output|data|completion)"\s*:/.test(trimmed));
 }
 
 function jsonError(text: string, httpError: boolean): { error: unknown; status?: number } | undefined {

@@ -911,7 +911,7 @@ async function handleProxyRequest(c: any): Promise<Response> {
     }
 
     if (previousAttemptRoute === route) retryIndexForRoute += 1;
-    else if (previousAttemptRoute) fallbackAttempts += 1;
+    else if (route !== initialRoute) fallbackAttempts += 1;
     previousAttemptRoute = route;
     totalAttempts += 1;
     console.log('[REQ_HEADERS_FWD]', {
@@ -928,7 +928,9 @@ async function handleProxyRequest(c: any): Promise<Response> {
       timeoutSettings,
       retryableStreamRequest,
     );
-    const firstByteTimeout = createRelayTimeout(upstreamTimeoutMs, 'Upstream response start timeout');
+    const progressMs = smartFailover && retryableStreamRequest ? failoverPolicy.firstProgressTimeoutMs : 0;
+    const headerLimit = progressMs > 0 ? Math.min(upstreamTimeoutMs, progressMs) : upstreamTimeoutMs;
+    const firstByteTimeout = createRelayTimeout(headerLimit, 'Upstream response start timeout');
     const attemptSignal = AbortSignal.any([relaySignal, firstByteTimeout.signal]);
     const proxyStart = nowPerfMs();
     let upstreamResponse: Response | undefined;
@@ -948,7 +950,11 @@ async function handleProxyRequest(c: any): Promise<Response> {
       }
       checkRelayAbort();
       firstByteTimeout.enforce();
-      const inspected = await inspectResponse(upstreamResponse, failoverPolicy, relaySignal);
+      // The progress budget starts at dispatch, not after receiving headers.
+      const inspectionPolicy = progressMs > 0
+        ? { ...failoverPolicy, firstProgressTimeoutMs: Math.max(1, progressMs - elapsedPerfMs(proxyStart)) }
+        : failoverPolicy;
+      const inspected = await inspectResponse(upstreamResponse, inspectionPolicy, relaySignal);
       upstreamResponse = inspected.response;
       checkRelayAbort();
       failure = inspected.failure;
@@ -956,8 +962,11 @@ async function handleProxyRequest(c: any): Promise<Response> {
       void upstreamResponse?.body?.cancel().catch(() => undefined);
       checkRelayAbort();
       const timedOut = firstByteTimeout.signal.aborted || (error instanceof Error && error.name === 'TimeoutError');
-      upstreamResponse = buildFailureResponse(route, error, upstreamTimeoutMs, timedOut);
-      failure = { kind: timedOut ? 'timeout' : 'network_error' };
+      const progressExpired = firstByteTimeout.signal.aborted && headerLimit < upstreamTimeoutMs;
+      upstreamResponse = progressExpired
+        ? buildGatewayErrorResponse(route.type, 504, 'No upstream progress before the deadline')
+        : buildFailureResponse(route, error, headerLimit, timedOut);
+      failure = { kind: progressExpired ? 'first_progress_timeout' : timedOut ? 'timeout' : 'network_error' };
       fromUpstream = false;
     }
     const decision = failure ? decideFailure(failoverPolicy, failure, retryIndexForRoute) : undefined;
