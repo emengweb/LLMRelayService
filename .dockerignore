@@ -5,3 +5,12 @@
 /CUSTOM.md
 /.vendor/workskill/browser-lifecycle-runtime/
 **/.codegraph/
+
+.git
+**/node_modules
+**/dist
+.env
+.env.*
+/data/
+**/*.sqlite*
+**/*.db*

@@ -7,7 +7,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Bun](https://img.shields.io/badge/runtime-Bun-black)](https://bun.sh)
 [![TypeScript](https://img.shields.io/badge/language-TypeScript-blue)](https://www.typescriptlang.org)
-[![Docker Image](https://img.shields.io/badge/ghcr.io-gojam11%2Fllmrelayservice-blue?logo=docker)](https://github.com/GoJam11/LLMRelayService/pkgs/container/llmrelayservice)
+[![Docker Image](https://img.shields.io/badge/ghcr.io-emengweb%2Fllmrelayservice-blue?logo=docker)](https://github.com/emengweb/LLMRelayService/pkgs/container/llmrelayservice)
 
 ---
 
@@ -200,7 +200,7 @@ print(response.choices[0].message.content)
 ```yaml
 services:
   lrs:
-    image: ghcr.io/gojam11/llmrelayservice:main
+    image: ghcr.io/emengweb/llmrelayservice:main
     container_name: lrs
     restart: unless-stopped
     ports:
@@ -283,7 +283,7 @@ docker run -d \
   -e GATEWAY_API_KEY=your-secure-key \
   -e DATABASE_URL=sqlite:///data/llm-relay.db \
   -v lrs_data:/data \
-  ghcr.io/gojam11/llmrelayservice:main
+  ghcr.io/emengweb/llmrelayservice:main
 ```
 
 ### 2. 搭配独立 PostgreSQL（多实例 / 高并发场景）
@@ -293,7 +293,7 @@ docker run -d \
   -p 3300:3300 \
   -e GATEWAY_API_KEY=your-secure-key \
   -e DATABASE_URL=postgresql://user:password@host:5432/lrs_db \
-  ghcr.io/gojam11/llmrelayservice:main
+  ghcr.io/emengweb/llmrelayservice:main
 ```
 
 ---
