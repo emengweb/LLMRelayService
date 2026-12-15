@@ -3,7 +3,7 @@
 #   GATEWAY_API_KEY=your-key docker compose -f docker-compose.sqlite.yml up -d
 services:
   app:
-    image: ghcr.io/gojam11/llmrelayservice:main
+    image: ghcr.io/emengweb/llmrelayservice:main
     ports:
       - "3001:3000"
     environment:
