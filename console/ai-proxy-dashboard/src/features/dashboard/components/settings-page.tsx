@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react"
-import { Clock, Database, Globe, Loader2, Palette, RefreshCw, Save } from "lucide-react"
+import { Clock, Database, Globe, Loader2, Palette, RefreshCw, Save, Tags } from "lucide-react"
 import { useTranslation } from "react-i18next"
 
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
@@ -9,6 +9,8 @@ import { Skeleton } from "@/components/ui/skeleton"
 import { cn } from "@/lib/utils"
 import { fetchGatewayTimeoutSettings, updateGatewayTimeoutSettings } from "@/features/dashboard/api"
 import type { GatewayTimeoutSettingsPayload, TimeoutLimit } from "@/features/dashboard/types"
+import { getPrices, saveSettings, type PriceSettings } from "./price-client"
+import { PriceSyncFields } from "./price-settings"
 
 type TimeoutFormState = {
   defaultFirstByteTimeoutSeconds: string
@@ -17,7 +19,7 @@ type TimeoutFormState = {
   responseIdleTimeoutSeconds: string
 }
 
-type SectionId = "upstream" | "records" | "cors"
+type SectionId = "upstream" | "prices" | "records" | "cors"
 
 function secondsText(ms: number): string {
   const seconds = ms / 1000
@@ -168,7 +170,13 @@ function SectionNavItem({
 }
 
 export function SettingsPage({ onUnauthorized }: { onUnauthorized: () => void }) {
-  const { t } = useTranslation()
+  const { t, i18n } = useTranslation()
+  const en = i18n.language.startsWith("en")
+  const priceLabel = en ? "Price sync" : "价格同步"
+  const [priceSettings, setPriceSettings] = useState<PriceSettings | null>(null)
+  const [priceDraft, setPriceDraft] = useState<PriceSettings | null>(null)
+  const [priceError, setPriceError] = useState("")
+  const priceForm = useRef<HTMLFormElement>(null)
   const [settings, setSettings] = useState<GatewayTimeoutSettingsPayload | null>(null)
   const [form, setForm] = useState<TimeoutFormState>({
     defaultFirstByteTimeoutSeconds: "300",
@@ -178,13 +186,15 @@ export function SettingsPage({ onUnauthorized }: { onUnauthorized: () => void })
   })
   const [error, setError] = useState("")
   const [feedback, setFeedback] = useState("")
-  const [loading, setLoading] = useState(false)
+  const [loading, setLoading] = useState(true)
+  const [refresh, setRefresh] = useState(0)
   const [saving, setSaving] = useState(false)
   const [activeSection, setActiveSection] = useState<SectionId>("upstream")
 
   const scrollRef = useRef<HTMLDivElement>(null)
   const sectionRefs = useRef<Record<SectionId, HTMLDivElement | null>>({
     upstream: null,
+    prices: null,
     records: null,
     cors: null,
   })
@@ -202,27 +212,53 @@ export function SettingsPage({ onUnauthorized }: { onUnauthorized: () => void })
     return false
   }
 
-  const loadSettings = async () => {
+  const loadSettings = () => {
     setLoading(true)
-    try {
-      const data = await fetchGatewayTimeoutSettings()
-      setSettings(data)
-      setForm(toForm(data))
-      setError("")
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err)
-      if (handleUnauthorized(message)) return
-      setError(message)
-    } finally {
-      setLoading(false)
-    }
+    setFeedback("")
+    setRefresh((value) => value + 1)
   }
 
   useEffect(() => {
-    void loadSettings()
-  }, [])
+    let active = true
+    function failed(err: unknown, showError: (message: string) => void) {
+      if (!active) return
+      const message = err instanceof Error ? err.message : String(err)
+      if (message === "unauthorized") onUnauthorized()
+      else showError(message)
+    }
+    const upstream = fetchGatewayTimeoutSettings().then(
+      (data) => {
+        if (!active) return
+        setSettings(data)
+        setForm(toForm(data))
+        setError("")
+      },
+      (err) => failed(err, setError)
+    )
+    const prices = getPrices().then(
+      (data) => {
+        if (!active) return
+        setPriceSettings(data.settings)
+        setPriceDraft(data.settings)
+        setPriceError("")
+      },
+      (err) => failed(err, setPriceError)
+    )
+    void Promise.all([upstream, prices]).finally(() => {
+      if (active) setLoading(false)
+    })
+    return () => {
+      active = false
+    }
+  }, [onUnauthorized, refresh])
 
-  const canSubmit = settings !== null && !saving
+  useEffect(() => {
+    if (!feedback) return
+    const timer = window.setTimeout(() => setFeedback(""), 1800)
+    return () => window.clearTimeout(timer)
+  }, [feedback])
+
+  const canSubmit = settings !== null && !saving && !loading
 
   const restoreDefaults = () => {
     if (!settings) return
@@ -235,8 +271,14 @@ export function SettingsPage({ onUnauthorized }: { onUnauthorized: () => void })
   }
 
   const handleSave = async () => {
-    if (!settings) return
+    if (!settings || !canSubmit) return
+    if (priceForm.current && !priceForm.current.reportValidity()) {
+      setActiveSection("prices")
+      return
+    }
+    let upstreamSaved = false
     try {
+      setFeedback("")
       setSaving(true)
       const payload = {
         defaultFirstByteTimeoutMs: parseSeconds(form.defaultFirstByteTimeoutSeconds, t("settings.defaultFirstByteLabel"), settings.limits.firstByte, t),
@@ -244,16 +286,36 @@ export function SettingsPage({ onUnauthorized }: { onUnauthorized: () => void })
         imageFirstByteTimeoutMs: parseSeconds(form.imageFirstByteTimeoutSeconds, t("settings.imageFirstByteLabel"), settings.limits.firstByte, t),
         responseIdleTimeoutMs: parseSeconds(form.responseIdleTimeoutSeconds, t("settings.responseIdleLabel"), settings.limits.responseIdle, t),
       }
-      const next = await updateGatewayTimeoutSettings(payload)
-      setSettings(next)
-      setForm(toForm(next))
+      const timeoutKeys = Object.keys(payload) as (keyof typeof payload)[]
+      if (timeoutKeys.some((key) => payload[key] !== settings[key])) {
+        const next = await updateGatewayTimeoutSettings(payload)
+        setSettings(next)
+        setForm(toForm(next))
+        upstreamSaved = true
+      }
+      // A price-only save must not write unrelated gateway timeouts (and vice versa).
+      if (
+        priceDraft &&
+        priceSettings &&
+        (Object.keys(priceDraft) as (keyof PriceSettings)[]).some(
+          (key) => priceDraft[key] !== priceSettings[key]
+        )
+      ) {
+        const next = await saveSettings(priceDraft)
+        setPriceSettings(next)
+        setPriceDraft(next)
+        setPriceError("")
+      }
       setError("")
       setFeedback(t("settings.saved"))
-      window.setTimeout(() => setFeedback(""), 1800)
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err)
       if (handleUnauthorized(message)) return
-      setError(message)
+      setError(
+        upstreamSaved
+          ? `${en ? "Timeouts saved. Price sync settings were not saved" : "超时设置已保存，价格同步设置未保存"}：${message}`
+          : message
+      )
     } finally {
       setSaving(false)
     }
@@ -268,7 +330,13 @@ export function SettingsPage({ onUnauthorized }: { onUnauthorized: () => void })
     <div className="flex flex-col gap-6">
       {/* Toolbar — actions */}
       <div className="flex flex-wrap items-center justify-end gap-2">
-        <Button type="button" variant="outline" size="sm" disabled={loading} onClick={() => void loadSettings()}>
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          disabled={loading || saving}
+          onClick={loadSettings}
+        >
           <RefreshCw data-icon="inline-start" className={loading ? "animate-spin" : ""} />
           {t("common.refresh")}
         </Button>
@@ -297,7 +365,7 @@ export function SettingsPage({ onUnauthorized }: { onUnauthorized: () => void })
           <Skeleton className="h-32 w-full" />
         </div>
       ) : (
-        <div className="grid grid-cols-1 gap-6 lg:grid-cols-[280px_1fr]">
+        <div className="grid grid-cols-1 gap-6 lg:grid-cols-[280px_minmax(0,1fr)]">
           {/* Section nav */}
           <div className="flex flex-col gap-1.5">
             <SectionNavItem
@@ -306,6 +374,13 @@ export function SettingsPage({ onUnauthorized }: { onUnauthorized: () => void })
               count={t("settings.itemCount", { count: 4 })}
               active={activeSection === "upstream"}
               onClick={() => goToSection("upstream")}
+            />
+            <SectionNavItem
+              icon={<Tags className="h-4 w-4" />}
+              label={priceLabel}
+              count={t("settings.itemCount", { count: 7 })}
+              active={activeSection === "prices"}
+              onClick={() => goToSection("prices")}
             />
             <SectionNavItem
               icon={<Database className="h-4 w-4" />}
@@ -368,6 +443,55 @@ export function SettingsPage({ onUnauthorized }: { onUnauthorized: () => void })
                     limit={settings.limits.responseIdle}
                   />
                 </div>
+              </div>
+
+              <div
+                ref={(el) => {
+                  sectionRefs.current.prices = el
+                }}
+                className="min-w-0 scroll-mt-4"
+              >
+                <SectionTitle>{priceLabel}</SectionTitle>
+                {priceError && (
+                  <Alert variant="destructive" className="mt-4">
+                    <AlertTitle>
+                      {en
+                        ? "Could not load price settings"
+                        : "价格同步设置加载失败"}
+                    </AlertTitle>
+                    <AlertDescription className="break-all">
+                      {priceError}
+                    </AlertDescription>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      disabled={loading || saving}
+                      className="mt-2 w-fit"
+                      onClick={loadSettings}
+                    >
+                      {t("common.refresh")}
+                    </Button>
+                  </Alert>
+                )}
+                {priceDraft ? (
+                  <form
+                    ref={priceForm}
+                    aria-label={priceLabel}
+                    onSubmit={(event) => {
+                      event.preventDefault()
+                      void handleSave()
+                    }}
+                  >
+                    <PriceSyncFields
+                      settings={priceDraft}
+                      onChange={setPriceDraft}
+                      disabled={saving || loading}
+                    />
+                  </form>
+                ) : (
+                  !priceError && <Skeleton className="mt-4 h-64 w-full" />
+                )}
               </div>
 
               {/* Records (read-only) */}
@@ -455,10 +579,19 @@ export function SettingsPage({ onUnauthorized }: { onUnauthorized: () => void })
             </div>
 
             {/* Footer save bar */}
-            <div className="mt-7 flex items-center gap-3 border-t border-border pt-5">
-              <span className="text-[11.5px] text-muted-foreground">{t("settings.applyNote")}</span>
-              <Button type="button" variant="outline" size="sm" className="ml-auto" onClick={restoreDefaults}>
-                {t("settings.restoreDefaults")}
+            <div className="mt-7 flex flex-wrap items-center gap-3 border-t border-border pt-5">
+              <span className="min-w-0 flex-1 basis-52 text-[11.5px] text-muted-foreground">
+                {feedback || t("settings.applyNote")}
+              </span>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="ml-auto"
+                disabled={!canSubmit}
+                onClick={restoreDefaults}
+              >
+                {en ? "Reset timeouts" : "恢复默认超时"}
               </Button>
               <Button type="button" size="sm" disabled={!canSubmit} onClick={() => void handleSave()}>
                 {saving ? t("common.saving") : t("common.save")}

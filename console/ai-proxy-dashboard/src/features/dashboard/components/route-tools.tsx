@@ -37,6 +37,8 @@ import {
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import type { ModelAlias, ProviderInfo } from "../types"
 import { findProvider, getAliasTargets, type Target } from "./route-helper"
+import { TargetPrice } from "./route-editor-tools"
+import type { routePriceIndex } from "./route-chain-model"
 import {
   candidates,
   draftTargets,
@@ -46,6 +48,7 @@ import {
 } from "./route-import"
 
 type Props = {
+  prices?: ReturnType<typeof routePriceIndex>
   providers: ProviderInfo[]
   aliases: ModelAlias[]
   targets: Target[]
@@ -67,7 +70,7 @@ function useText() {
   return (zh: string, en: string) => (i18n.language.startsWith("en") ? en : zh)
 }
 
-function Choice({
+export function Choice({
   label,
   value,
   options,
@@ -108,7 +111,7 @@ function Choice({
   )
 }
 
-function Check({
+export function Check({
   checked,
   change,
   children,
@@ -149,7 +152,7 @@ function Actions({
   )
 }
 
-function QuickAdd({ providers, targets, onApply, disabled }: Props) {
+function QuickAdd({ providers, targets, onApply, disabled, prices }: Props) {
   const text = useText()
   const id = useId()
   const primary = findProvider(providers, targets[0]?.provider ?? "")
@@ -290,6 +293,12 @@ function QuickAdd({ providers, targets, onApply, disabled }: Props) {
                           ? text("已启用", "Enabled")
                           : text("已停用", "Disabled")}
                       </span>
+                      {prices && (
+                        <TargetPrice
+                          row={prices.models.get(key)}
+                          channel={prices.channels.get(target.provider)}
+                        />
+                      )}
                     </span>
                   </Check>
                 </li>

@@ -309,6 +309,8 @@ Access `http://localhost:3300` to interact with the web dashboard:
 
 [Routing, alias suggestions and account pool settings](docs/routing.en.md) · [Investigating reliability](docs/reliability.en.md)
 
+[Channel pricing and dynamic routing](docs/channel-pricing.en.md)
+
 ### Channel reliability
 
 Monitoring → Channel reliability starts with all active channels and models over the last 24 hours. Filter by time, channel, model, outcome or error type. Select a status segment to zoom in or click a ranking or error to narrow the sample. Empty segments mean no samples. Success rate uses the filtered denominator; filtering to failures does not measure overall availability. Mean, P95 and time to first token (TTFT) use valid successful samples only. HTTP 499 is excluded.

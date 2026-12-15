@@ -1,6 +1,6 @@
-import { expect, test } from 'bun:test';
+import { expect, spyOn, test } from 'bun:test';
 import { eq } from 'drizzle-orm';
-import { analyze, AttemptWindow, getReliability, summarize, validWindow } from '../src/reliability';
+import { analyze, AttemptWindow, getReliability, routeHealth, summarize, upstreamAttempts, validWindow } from '../src/reliability';
 import { createDbClient } from '../src/db/client';
 import { consoleRequests } from '../src/db/schema';
 import app from '../src/index';
@@ -32,6 +32,28 @@ test('bounded memory evicts the oldest attempt and reports only relevant truncat
   expect(ring.read(130, 150).rows[0]?.total).toBe(1);
   expect(ring.read(130, 150).truncated).toBe(false);
   expect(ring.read(151, 200).rows).toEqual([]);
+});
+
+test('route health groups retained attempts by channel and model, using only successful latency samples', () => {
+  const asOf = Date.now() + 2_000;
+  const channel = 'health:a';
+  const routeModel = 'b:c';
+  for (const [ago, status, ms, reason] of [
+    [10, 200, 10], [20, 200, 50], [30, 200, 500, 'quota'], [40, 499, 500], [1_001, 200, 1000],
+  ] as const) {
+    upstreamAttempts.add({ channel, model: routeModel, at: asOf - ago, status, ms, reason });
+  }
+  upstreamAttempts.add({ channel: 'health:a:b', model: 'c', at: asOf - 10, status: 502, ms: 100 });
+  const now = spyOn(Date, 'now').mockReturnValue(asOf);
+  try {
+    const health = routeHealth(1_000);
+    expect(health.get(JSON.stringify([channel, routeModel]))).toEqual({ total: 3, success: 2, avgMs: 30, p95Ms: 50 });
+    expect(health.get(JSON.stringify(['health:a:b', 'c']))).toEqual({ total: 1, success: 0, avgMs: null, p95Ms: null });
+    expect(health.has(JSON.stringify([channel, null]))).toBe(false);
+    expect(routeHealth(5).has(JSON.stringify([channel, routeModel]))).toBe(false);
+  } finally {
+    now.mockRestore();
+  }
 });
 
 test('history uses final channel, real request model and completed results only', async () => {

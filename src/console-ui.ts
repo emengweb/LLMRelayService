@@ -1,3 +1,4 @@
+import { registerPriceRoutes } from './price-api';
 import type { Context } from 'hono';
 import type { Hono } from 'hono';
 import { deleteCookie, getCookie, setCookie } from 'hono/cookie';
@@ -404,6 +405,7 @@ function parseConsoleFilters(c: Context): ParsedFilters {
 }
 
 export function registerConsoleRoutes(app: Hono<any>): void {
+  registerPriceRoutes(app, isAuthenticated);
   app.get('/__console', (c) => c.redirect('/'));
   app.get('/__debug', (c) => c.redirect('/'));  // legacy redirect
 

@@ -79,15 +79,18 @@ import type { GatewayFailoverPolicyPayload, ModelAlias, ModelFallbackMode, Provi
 import type { TestProviderResult } from "@/features/dashboard/api"
 import type { RouteTab } from "@/features/dashboard/hooks/use-hash-route"
 
-import { attachMenu, format, issues, findProvider, type Target } from "./route-helper"
+import { attachMenu, format, issues, findProvider, getAliasTargets, type Target } from "./route-helper"
+import { getPrices, takeRouteDraft } from "./price-client"
+import { draftTargets, targetKey } from "./route-import"
+import { RouteRankingTools } from "./route-ranking"
 import { RelaySettings } from "./relay-settings"
 import { RouteDiagnostics } from "./route-diagnostics"
 import { RouteTools } from "./route-tools"
 import { RouteInfo } from "./route-info"
-import { buildRoutePlan } from "./route-chain-model"
+import { buildRoutePlan, previewRouteDraft, routePriceIndex } from "./route-chain-model"
 import { RouteChain } from "./route-chain"
 import { moveTarget, updateRule } from "./route-draft"
-import { BatchTargets, ChannelStats, InlineFallback, RowActions } from "./route-editor-tools"
+import { BatchTargets, ChannelStats, InlineFallback, ModelAvailability, PriceHelp, RowActions, TargetPrice } from "./route-editor-tools"
 import type { ConsoleStatsBucket } from "../types"
 import type { GatewayFailoverPolicy } from "../types"
 
@@ -148,9 +151,17 @@ function getProviderRef(provider: ProviderInfo): string {
   return provider.providerUuid || provider.channelName
 }
 
-function getAliasTargets(alias: ModelAlias): Array<{ provider: string; model: string }> {
-  return alias.targets?.length ? alias.targets : [{ provider: alias.provider, model: alias.model }]
+function aliasDraft(alias: ModelAlias | null, targets: Target[]) {
+  return {
+    alias: alias?.alias ?? "",
+    targets: targets.map(target => createTargetDraft(target.provider, target.model)),
+    description: alias?.description ?? "",
+    visible: alias?.visible ?? true,
+    returnRealModel: alias?.returnRealModel === true,
+  }
 }
+
+type RoutePrices = ReturnType<typeof routePriceIndex> | "loading" | "error"
 
 function buildRouteMapEntries(
   aliases: ModelAlias[],
@@ -281,11 +292,13 @@ function FailoverTriggerCheckbox({
 function AliasForm({
   draft,
   providers,
-  stats, copy, onChange,
+  stats, prices, reloadPrices, copy, onChange,
 }: {
   draft: typeof EMPTY_FORM
   providers: ProviderInfo[]
   stats: Map<string, ConsoleStatsBucket>
+  prices: RoutePrices
+  reloadPrices: () => void
   copy: (targets: Target[]) => void
   onChange: (patch: Partial<typeof EMPTY_FORM>) => void
 }) {
@@ -326,11 +339,21 @@ function AliasForm({
             {t("routes.routeTargetAdd")}
           </Button>
         </div>
-        <div className="flex items-center text-xs text-muted-foreground">{en ? 'Channel · 24h success / mean time' : '渠道 · 近 24 小时成功率 / 平均耗时'}<RouteInfo topic="metrics" label={en ? 'Channel statistics' : '渠道统计'} /></div>
+        <div className="flex flex-wrap items-center gap-x-2 text-xs text-muted-foreground">
+          <span className="inline-flex items-center">{en ? 'Channel · 24h success / mean time' : '渠道 · 近 24 小时成功率 / 平均耗时'}<RouteInfo topic="metrics" label={en ? 'Channel statistics' : '渠道统计'} /></span>
+          <span className="inline-flex items-center">{en ? 'Effective price' : '实际价格'}<PriceHelp /></span>
+          <Button type="button" variant="ghost" size="xs" disabled={prices === "loading"} onClick={reloadPrices}>
+            <RefreshCw className={prices === "loading" ? "animate-spin" : undefined} />
+            {prices === "loading" ? (en ? "Loading prices…" : "正在读取价格…") : (en ? "Reload prices" : "重读价格")}
+          </Button>
+        </div>
+        {prices === "error" && <p role="alert" className="text-xs text-destructive">{en ? 'Could not load prices. You can still edit static targets.' : '价格读取失败，仍可编辑静态目标。'}</p>}
         <div data-target-list className="grid min-w-0 gap-2">
           {targets.map((target, index) => {
             const selectedProvider = findProvider(providers, target.provider)
             const availableModels = selectedProvider?.models ?? []
+            const uuid = selectedProvider?.providerUuid || target.provider
+            const modelPrice = typeof prices !== 'string' ? prices.models.get(targetKey({ provider: uuid, model: target.model })) : undefined
 
             return (
               <div key={target.id} data-target-row className="min-w-0 rounded-lg border border-border/70 px-3 pb-3">
@@ -371,7 +394,14 @@ function AliasForm({
                   </SelectContent>
                 </Select>
                 </div>
-                {selectedProvider && <ChannelStats provider={selectedProvider} stats={stats.get(selectedProvider.channelName)} />}
+                {selectedProvider && <div className="mt-2 grid gap-0.5">
+                  <span className="flex flex-wrap items-center gap-x-2 text-xs text-muted-foreground">
+                    {selectedProvider.type === 'openai' ? 'OpenAI' : 'Anthropic'}
+                    <ChannelStats provider={selectedProvider} stats={stats.get(selectedProvider.channelName)} />
+                  </span>
+                  {modelPrice && <ModelAvailability row={modelPrice} />}
+                  {typeof prices !== 'string' && <TargetPrice channel={prices.channels.get(uuid)} row={modelPrice} />}
+                </div>}
                 {target.provider && !selectedProvider && <p className="text-xs text-destructive">{en ? 'Missing channel' : '渠道不存在'} · {target.provider}</p>}
                 {target.model && selectedProvider && !availableModels.some(m => m.model === target.model) && <p className="text-xs text-destructive">{en ? 'Unlisted model' : '未声明模型'} · {target.model}</p>}
 
@@ -808,6 +838,10 @@ export function RoutesPage({
   const [undo, setUndo] = useState<{ before: FailoverFormState; after: FailoverFormState } | null>(null)
   const [copyStatus, setCopyStatus] = useState("")
   const [stats, setStats] = useState(new Map<string, ConsoleStatsBucket>())
+  const [prices, setPrices] = useState<RoutePrices>("loading")
+  const [priceRevision, setPriceRevision] = useState(0)
+  const readModelDraft = React.useRef(false)
+  const loadRevision = React.useRef<symbol | null>(null)
   const [search, setSearch] = useState("")
   const [failoverForm, setFailoverForm] = useState<FailoverFormState | null>(null)
   const [error, setError] = useState("")
@@ -826,6 +860,7 @@ export function RoutesPage({
   const [submitting, setSubmitting] = useState(false)
   const [submitError, setSubmitError] = useState("")
   const [aliasFeedback, setAliasFeedback] = useState("")
+  const [imported, setImported] = useState<{ added: number; skipped: number } | null>(null)
 
   const [showRule, setShowRule] = useState(false)
   const english = i18n.language.startsWith("en")
@@ -847,6 +882,8 @@ export function RoutesPage({
   )
 
   const load = useCallback(async () => {
+    const revision = Symbol()
+    loadRevision.current = revision
     try {
       setLoading(true)
       const [aliasData, providerData, failoverData] = await Promise.all([
@@ -854,6 +891,7 @@ export function RoutesPage({
         fetchProviders(),
         fetchGatewayFailoverPolicy(),
       ])
+      if (revision !== loadRevision.current) return
       // Validate the entire snapshot before publishing any part of it to the view.
       if (!Array.isArray(aliasData?.aliases) || !Array.isArray(providerData?.providers)
         || !Array.isArray(failoverData?.customModelFallbacks)
@@ -872,17 +910,66 @@ export function RoutesPage({
       setError("")
       setFailoverError("")
     } catch (err) {
+      if (revision !== loadRevision.current) return
       const message = err instanceof Error ? err.message : String(err)
       if (handleUnauth(message)) return
       setError(message)
     } finally {
-      setLoading(false)
+      if (revision === loadRevision.current) setLoading(false)
     }
   }, [handleUnauth, i18n])
 
   useEffect(() => {
     void load()
+    return () => { loadRevision.current = null }
   }, [load])
+
+  // Consume only after a successful load, never in a double-invoked Strict Mode initializer.
+  const receiveDraft = React.useEffectEvent((saved: ModelAlias[]) => {
+    try {
+      const incoming = takeRouteDraft()
+      if (!incoming) return
+      const alias = saved.find(a => a.alias === incoming.alias) ?? null
+      if (incoming.alias && !alias) {
+        setError(english ? 'The selected alias no longer exists. Choose a route again in Models.' : '所选别名已不存在，请回到模型页重新选择。')
+        return
+      }
+      const current = alias ? getAliasTargets(alias) : []
+      const preview = previewRouteDraft(providers, current, incoming.targets, 'append')
+      if (preview.blocked || !incoming.targets.length) {
+        setError(english ? 'The selected channels or models changed. Check the selection in Models.' : '所选渠道或模型已变更，请回到模型页检查。')
+        return
+      }
+      setEditTarget(alias)
+      setCreatingAlias(!alias)
+      setDraft(aliasDraft(alias, preview.additions.length ? preview.result : current))
+      if (alias && preview.additions.length) setPreviousTargets(aliasDraft(alias, current).targets)
+      setImported({ added: preview.additions.length, skipped: incoming.targets.length - preview.additions.length })
+    } catch {
+      setError(english ? 'Could not read the draft from Models.' : '无法读取模型页生成的草稿。')
+    }
+  })
+  useEffect(() => {
+    if (activeTab !== 'aliases' || !aliases || readModelDraft.current) return
+    readModelDraft.current = true
+    receiveDraft(aliases)
+  }, [activeTab, aliases])
+
+  const showPrices = activeTab === 'aliases' && aliases !== null
+  useEffect(() => {
+    if (!showPrices) return
+    let live = true
+    getPrices().then(data => {
+      if (live) setPrices(routePriceIndex(data))
+    }).catch(err => {
+      if (live && !handleUnauth(err instanceof Error ? err.message : String(err))) setPrices('error')
+    })
+    return () => { live = false }
+  }, [showPrices, providers, priceRevision, handleUnauth])
+  function reloadPrices() {
+    setPrices('loading')
+    setPriceRevision(n => n + 1)
+  }
   useEffect(() => {
     if (!providers.length) return
     let live = true
@@ -908,7 +995,7 @@ export function RoutesPage({
   const edited = editTarget ? targetChanged || !sameAlias || draft.description !== (editTarget.description ?? "") || draft.visible !== editTarget.visible || draft.returnRealModel !== !!editTarget.returnRealModel : creatingAlias && (!!draft.alias || draft.targets.some(t => t.provider || t.model))
   const confirmDiscard = () => !submitting && !savingFailover && (!(ruleDirty || edited) || window.confirm(english ? "Discard unsaved edits?" : "放弃当前未保存的更改？"))
   function resetEditor() {
-    setPreviousTargets(null); setLocalRule(null); setRuleMessage("")
+    setPreviousTargets(null); setLocalRule(null); setRuleMessage(""); setImported(null)
   }
   function changeTargets(rows: Target[]) {
     setPreviousTargets(draft.targets)
@@ -959,13 +1046,7 @@ export function RoutesPage({
     resetEditor()
     setEditTarget(alias)
     setCreatingAlias(false)
-    setDraft({
-      alias: alias.alias,
-      targets: (alias.targets?.length ? alias.targets : [{ provider: alias.provider, model: alias.model }]).map((target) => createTargetDraft(target.provider, target.model)),
-      description: alias.description ?? "",
-      visible: alias.visible,
-      returnRealModel: alias.returnRealModel === true,
-    })
+    setDraft(aliasDraft(alias, getAliasTargets(alias)))
     setSubmitError("")
     setDialogOpen(false)
   }
@@ -1008,6 +1089,7 @@ export function RoutesPage({
         setCreatingAlias(false)
       }
       setPreviousTargets(null)
+      setImported(null)
       setAliasFeedback(t("routes.aliasSavedToast"))
       window.setTimeout(() => setAliasFeedback(""), 1800)
       setDialogOpen(false)
@@ -1023,6 +1105,7 @@ export function RoutesPage({
       setTogglingId(alias.id)
       const updated = await toggleModelAlias(alias.id, enabled)
       setAliases((cur) => cur?.map((a) => (a.id === updated.id ? updated : a)) ?? null)
+      setEditTarget(cur => cur?.id === updated.id ? { ...cur, enabled: updated.enabled } : cur)
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err)
       if (handleUnauth(message)) return
@@ -1410,6 +1493,7 @@ export function RoutesPage({
             <span className="text-[13px] font-semibold">{t("routes.routeMapTitle")}</span><span className="inline-flex sm:hidden"><GeekBadge /></span>
             <span className="text-[13px] text-muted-foreground">—</span>
             <span className="text-[13px] text-muted-foreground">{t("routes.routeMapDesc")}</span>
+            <p className="w-full text-xs text-muted-foreground">{english ? 'Saved static routes only. Open a route’s dynamic group for the current snapshot.' : '此处仅展示已保存的静态路由，当前动态快照请在对应路由的「动态组」中查看。'}</p>
           </div>
           {aliases === null ? (
             <div className="space-y-2 p-6">
@@ -1633,15 +1717,21 @@ export function RoutesPage({
                     <div className="flex-1 overflow-auto px-4 sm:px-7 py-6">
                       <div className="mb-3 flex flex-wrap items-center gap-2 bg-card py-1 sm:sticky sm:top-0 sm:z-10 [&_button]:max-lg:min-h-11">
                         <Button size="xs" variant="outline" onClick={() => copyTargets(draft.targets)}>{english ? "Copy targets" : "复制配置"}</Button>
+                        <RouteRankingTools key={editTarget?.id ?? 'new'} alias={editTarget} targets={draftTargets(draft.targets, providers)}
+                          providers={providers} disabled={submitting || savingFailover || deletingId !== null} onApply={changeTargets} onUnauthorized={onUnauthorized} />
                         <RouteTools targets={draft.targets} alias={draft.alias} providers={providers} aliases={aliases ?? []}
+                          prices={typeof prices === 'string' ? undefined : prices}
                           onApply={changeTargets} onClone={cloneRoute} disabled={submitting || savingFailover} />
                         <BatchTargets targets={draft.targets} providers={providers} apply={changeTargets} />
                         {failoverPolicy && <RouteChain alias={modelName} targets={draft.targets} providers={providers} aliases={previewAliases} fallbacksText={ruleText} policy={failoverPolicy} />}
-                        {previousTargets && <Button variant="ghost" size="xs" onClick={() => {setDraft({ ...draft, targets: previousTargets }); setPreviousTargets(null)}}><RotateCcw/>{english ? "Undo targets" : "撤销目标修改"}</Button>}
+                        {previousTargets && <Button variant="ghost" size="xs" onClick={() => {setDraft({ ...draft, targets: previousTargets }); setPreviousTargets(null); setImported(null)}}><RotateCcw/>{english ? "Undo targets" : "撤销目标修改"}</Button>}
                       </div>
+                      {imported && <p role="status" className="mb-3 rounded-md bg-accent/50 px-3 py-2 text-xs leading-relaxed">
+                        {english ? `From Models: ${imported.added} added, ${imported.skipped} duplicates skipped. No changes saved.` : `已从模型页添加 ${imported.added} 项，跳过 ${imported.skipped} 个重复目标。尚未保存。`}
+                      </p>}
                       <fieldset disabled={submitting || savingFailover} className="min-w-0">
                         <AliasForm
-                          draft={draft} stats={stats} copy={copyTargets} providers={providers}
+                          draft={draft} stats={stats} copy={copyTargets} providers={providers} prices={prices} reloadPrices={reloadPrices}
                           onChange={patch => {
                             if (patch.targets && patch.targets !== draft.targets) setPreviousTargets(draft.targets)
                             if (patch.alias !== undefined && !ruleDirty) setLocalRule(null)

@@ -171,7 +171,7 @@ describe('relay response inspection', () => {
     expect(normal.cancellation()).toBe('done');
   });
 
-  it('bounds slow error-body inspection and can forward the pending read without losing bytes', async () => {
+  it.each([true, false])('bounds slow error-body inspection and forwards the pending read (smart=%s)', async (smartFailover) => {
     const reason = { error: { message: 'Service temporarily unavailable' } };
     const text = JSON.stringify(reason);
     const split = text.indexOf('Service');
@@ -179,7 +179,7 @@ describe('relay response inspection', () => {
     const upstream = new Response(new ReadableStream<Uint8Array>({
       start(controller) { writer = controller; writer.enqueue(encoder.encode(text.slice(0, split))); },
     }), { status: 503, headers: { 'content-type': 'application/json' } });
-    const inspected = await inspectResponse(upstream, policy(), signal);
+    const inspected = await inspectResponse(upstream, policy({ smartFailover }), signal);
     expect(inspected.failure).toMatchObject({ kind: 'status', status: 503 });
     writer.enqueue(encoder.encode(text.slice(split)));
     writer.close();

@@ -25,6 +25,7 @@ import { getCustomModelFallbackModels, getGatewayFailoverPolicy } from './gatewa
 import { orderFallbackRoutes } from './route-order';
 import { upstreamAttempts } from './reliability';
 import { decideFailure, inspectResponse, cooldownRemaining, withRetrySlot, noteCooldown, waitForDelay, type RelayDecision, type RelayFailure } from './relay-resilience';
+import { recordRenewalOutcome, renewalChannelKey } from './renewal';
 import {
   convertResponsesRequestToChatCompletions,
   createResponsesChatCompatErrorResponse,
@@ -795,6 +796,8 @@ async function handleProxyRequest(c: any): Promise<Response> {
   let lastAttempt: ReturnType<typeof buildAttempt> | undefined;
   let pendingResponse: Response | undefined;
   let terminalReason: string | null = null;
+  // Only publish one result per client request and channel, after any same-channel retries.
+  const renewalOutcomes = new Map<string, boolean>();
 
   const discardPendingResponse = (): void => {
     // A discarded response must not keep the relay waiting on upstream cancellation.
@@ -861,6 +864,9 @@ async function handleProxyRequest(c: any): Promise<Response> {
       failoverReason: terminalReason ?? failoverReason,
       retryAttempt: retryIndexForRoute,
     });
+    if (!clientSignal.aborted) {
+      for (const [channelKey, quota] of renewalOutcomes) recordRenewalOutcome(channelKey, quota);
+    }
     console.log('[RES]', { request_id: requestId, status: upstreamResponse.status, status_text: upstreamResponse.statusText });
     const finalizeStart = nowPerfMs();
     const response = finalizeProxyResponse({
@@ -949,6 +955,7 @@ async function handleProxyRequest(c: any): Promise<Response> {
     const headerLimit = progressMs > 0 ? Math.min(upstreamTimeoutMs, progressMs) : upstreamTimeoutMs;
     const firstByteTimeout = createRelayTimeout(headerLimit, 'Upstream response start timeout');
     const attemptSignal = AbortSignal.any([relaySignal, firstByteTimeout.signal]);
+    const renewalKey = renewalChannelKey(route.channelName);
     const proxyStart = nowPerfMs();
     const observeAttempt = (status: number, reason?: string) => {
       upstreamAttempts.add({
@@ -981,6 +988,11 @@ async function handleProxyRequest(c: any): Promise<Response> {
       upstreamResponse = inspected.response;
       checkRelayAbort();
       failure = inspected.failure;
+      const observed = inspected.observedFailure ?? failure;
+      if (upstreamResponse.status !== 499 && observed?.status !== 499) {
+        if (observed?.kind === 'quota') renewalOutcomes.set(renewalKey, true);
+        else if (upstreamResponse.ok && !observed) renewalOutcomes.set(renewalKey, false);
+      }
     } catch (error) {
       void upstreamResponse?.body?.cancel().catch(() => undefined);
       if (!clientSignal.aborted && totalTimeout?.signal.aborted) observeAttempt(0, 'total_timeout');

@@ -1,3 +1,5 @@
+import { priceTick } from './price-engine';
+import { reloadPrices } from './price-sync';
 /**
  * LLM Gateway - Bun Server 入口
  */
@@ -134,6 +136,14 @@ async function resetDatabase(): Promise<{ success: boolean; message?: string; er
     await sql.end().catch(() => {});
     return { success: false, error: err?.message ?? String(err) };
   }
+}
+
+if (migrationStatus.state !== 'failed') {
+  // Only hydrate local records before listening. No remote price dependency at boot.
+  await reloadPrices().catch(() => console.warn('[pricing] Stored prices unavailable'));
+  const tick = () => priceTick().catch(() => console.warn('[pricing] Background refresh failed'));
+  void tick();
+  setInterval(tick, 60_000).unref();
 }
 
 Bun.serve({

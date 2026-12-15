@@ -222,10 +222,20 @@ export function getCostMetricRows(
     rows.push({ label: "计价模型", value: pricingModel })
   }
 
+  if (usageLike?.cost_pricing_source) {
+    const source = usageLike.cost_pricing_source
+    const names: Record<string, string> = {manual: "手动最终价", synced: "渠道同步价", catalog: "参考价"}
+    const rate = usageLike.cost_pricing_rate
+    rows.push({label: "价格来源", value: (names[source] ?? source) + (source !== "manual" && rate != null ? ` · 已含渠道倍率 ${rate}×` : "")})
+  }
+  if (pricing?.perRequest != null) {
+    rows.push({label: "按次计费", value: `${formatCostDetailed(pricing.perRequest)} / 次`})
+    return rows
+  }
   if (!pricing || !breakdown) {
     rows.push({
       label: "计算公式",
-      value: `缺少「${model}」的定价数据，可在「模型」页给该渠道模型配置价格后重新计算。`,
+      value: `缺少「${model}」的定价数据，可在「模型」页为后续请求配置价格。`,
     })
     return rows
   }

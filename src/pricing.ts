@@ -114,6 +114,7 @@ export function calculateCostWithPricing(
   usage: PricingUsage,
   pricing: ModelPricing | null | undefined,
   upstreamType?: PricingUsageUpstreamType,
+  responseStatus: number | null = 200,
 ): CostBreakdown {
   const {
     upstream_type,
@@ -125,7 +126,8 @@ export function calculateCostWithPricing(
   } = getCostTokenBuckets(usage, upstreamType);
   const outputTokens = usage.output_tokens ?? 0;
 
-  if (!pricing) {
+  const perRequest = pricing?.perRequest;
+  if (!pricing || perRequest != null) {
     return {
       upstream_type,
       uncached_input_tokens,
@@ -137,7 +139,9 @@ export function calculateCostWithPricing(
       output_cost: 0,
       cache_read_cost: 0,
       cache_write_cost: 0,
-      total_cost: 0,
+      total_cost: perRequest != null && responseStatus != null && responseStatus >= 200 && responseStatus < 300
+        ? perRequest
+        : 0,
       cache_read_price: 0,
       cache_write_5m_price: 0,
       cache_write_1h_price: 0,
@@ -261,8 +265,9 @@ export function calculateCost(
   usage: PricingUsage,
   modelId: string,
   upstreamType?: PricingUsageUpstreamType,
+  responseStatus?: number | null,
 ): CostBreakdown {
-  return calculateCostWithPricing(usage, getModelPricing(modelId), upstreamType);
+  return calculateCostWithPricing(usage, getModelPricing(modelId), upstreamType, responseStatus);
 }
 
 

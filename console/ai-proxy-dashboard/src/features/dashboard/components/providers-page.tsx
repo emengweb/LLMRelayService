@@ -46,6 +46,14 @@ import {
 } from "@/components/ui/field"
 import { Input } from "@/components/ui/input"
 import { InfoHint } from "./route-info"
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
+import {
+  clearRenewal,
+  getPrices,
+  type ChannelPrice,
+  type PriceData,
+} from "./price-client"
+import { ChannelPriceSettings } from "./price-settings"
 import { JsonViewer } from "@/components/ui/json-viewer"
 import { Checkbox } from "@/components/ui/checkbox"
 import { ScrollArea } from "@/components/ui/scroll-area"
@@ -457,7 +465,17 @@ export function ProvidersPage({
 }) {
   const [providers, setProviders] = useState<ProviderInfo[] | null>(null)
   const [error, setError] = useState("")
-  const { t } = useTranslation()
+  const { t, i18n } = useTranslation()
+  const en = i18n.language.startsWith("en")
+  const [prices, setPrices] = useState<PriceData | null>(null)
+  const [priceError, setPriceError] = useState("")
+  const [clearing, setClearing] = useState("")
+  const priceRequest = useRef(0)
+  const detailRequest = useRef(0)
+  const channelPrices = useMemo(
+    () => new Map(prices?.channels.map((item) => [item.channel, item])),
+    [prices]
+  )
   const [searchQuery, setSearchQuery] = useState("")
   const [typeFilter, setTypeFilter] = useState("all")
   const [statusFilter, setStatusFilter] = useState("all")
@@ -504,11 +522,66 @@ export function ProvidersPage({
     }
   }, [dialogOpen])
 
+  const loadPrices = useCallback(
+    async (updated?: ChannelPrice) => {
+      const request = ++priceRequest.current
+      if (updated) {
+        setPrices(
+          (prev) =>
+            prev && {
+              ...prev,
+              channels: prev.channels.map((item) =>
+                item.uuid === updated.uuid ? updated : item
+              ),
+            }
+        )
+      }
+      try {
+        const data = await getPrices()
+        if (request !== priceRequest.current) return
+        setPrices(data)
+        setPriceError("")
+      } catch (err) {
+        if (request !== priceRequest.current) return
+        const message = err instanceof Error ? err.message : String(err)
+        if (message === "unauthorized") onUnauthorized()
+        else setPriceError(message)
+      }
+    },
+    [onUnauthorized]
+  )
+
+  async function handleClearRenewal(channel: string) {
+    setClearing(channel)
+    try {
+      await clearRenewal(channel)
+      setPrices(
+        (prev) =>
+          prev && {
+            ...prev,
+            channels: prev.channels.map((item) =>
+              item.channel === channel ? { ...item, renewal: false } : item
+            ),
+          }
+      )
+      // Supersede any list request that started before the clear operation.
+      void loadPrices()
+      toast.success(en ? "Renewal flag cleared" : "已清除续费标记")
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err)
+      if (message === "unauthorized") onUnauthorized()
+      else toast.error(message)
+    } finally {
+      setClearing("")
+    }
+  }
+
   const loadProviders = useCallback(async () => {
     try {
       const data = await fetchProviders()
       setProviders(data.providers)
       setError("")
+      void loadPrices()
     } catch (err) {
       if (err instanceof Error && err.message === "unauthorized") {
         onUnauthorized()
@@ -517,7 +590,7 @@ export function ProvidersPage({
 
       setError(err instanceof Error ? err.message : String(err))
     }
-  }, [onUnauthorized])
+  }, [loadPrices, onUnauthorized])
 
   const testSingleProvider = useCallback(async (channelName: string, model?: string) => {
     setTestingChannels((prev) => new Set(prev).add(channelName))
@@ -620,6 +693,7 @@ export function ProvidersPage({
   }, [providers, searchQuery, statusFilter, typeFilter])
 
   function openCreateDialog() {
+    detailRequest.current++
     setDialogMode("create")
     setActiveProvider(null)
     setFormState(createFormState())
@@ -631,26 +705,33 @@ export function ProvidersPage({
   }
 
   async function openEditDialog(provider: ProviderInfo) {
-    selectedProviderRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
-    setDialogMode("edit")
-    setActiveProvider(provider)
-    setFormState(createFormState(provider))
-    setFormError("")
-    setShowApiKey(false)
-
+    const request = ++detailRequest.current
+    if (dialogOpen && activeProvider?.channelName === provider.channelName)
+      return
+    selectedProviderRef.current =
+      document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : null
+    let detail = provider
+    let loadError = ""
     try {
-      const detail = await fetchProvider(provider.channelName)
-      setActiveProvider(detail)
-      setFormState(createFormState(detail))
+      detail = await fetchProvider(provider.channelName)
     } catch (err) {
       if (err instanceof Error && err.message === "unauthorized") {
         onUnauthorized()
         return
       }
-
-      setFormError(err instanceof Error ? `${t("providers.loadApiKeyFailed", { error: err.message })}` : `${t("providers.loadApiKeyFailed", { error: String(err) })}`)
+      loadError = t("providers.loadApiKeyFailed", {
+        error: err instanceof Error ? err.message : String(err),
+      })
     }
-
+    // Keep the active pane and all price actions on the same saved channel.
+    if (request !== detailRequest.current) return
+    setDialogMode("edit")
+    setActiveProvider(detail)
+    setFormState(createFormState(detail))
+    setFormError(loadError)
+    setShowApiKey(false)
     setDialogOpen(true)
   }
 
@@ -875,9 +956,23 @@ export function ProvidersPage({
         </div>
       )
     }
+    const channel = activeProvider?.channelName ?? ""
+    const price = channelPrices.get(channel)
+    const hasSourceChanges =
+      activeProvider &&
+      (formState.targetBaseUrl.trim() !== activeProvider.targetBaseUrl ||
+        formState.channelName.trim() !== channel ||
+        formState.type !== activeProvider.type ||
+        formState.apiKeyDirty ||
+        formState.clearAuth ||
+        formState.models
+          .map((row) => row.model.trim())
+          .filter(Boolean)
+          .join("\n") !==
+          activeProvider.models.map((row) => row.model).join("\n"))
     return (
-      <form className="flex flex-col" onSubmit={handleSubmit}>
-        <div className="flex flex-wrap items-center gap-2.5 border-b border-border px-4 py-4 break-all sm:px-6">
+      <Tabs key={channel} defaultValue="channel" className="min-w-0 gap-0">
+        <div className="flex flex-wrap items-center gap-2.5 px-4 py-4 break-all sm:px-6">
           <span className="text-[15px] font-extrabold">
             {t("providers.editChannel")}
           </span>
@@ -920,265 +1015,342 @@ export function ProvidersPage({
             </>
           ) : null}
         </div>
-        <div className="flex min-w-0 flex-col gap-5 px-4 py-5 sm:px-6">
-          {formError ? (
-            <Alert variant="destructive">
-              <AlertTitle>{t("common.saveFailed")}</AlertTitle>
-              <AlertDescription>{formError}</AlertDescription>
-            </Alert>
-          ) : null}
-          <FieldGroup>
-            <Field>
-              <FieldLabel htmlFor="pane-channel-name">{t("providers.channelNameLabel")}</FieldLabel>
-              <Input
-                id="pane-channel-name"
-                value={formState.channelName}
-                onChange={(event) => setFormState((current) => ({ ...current, channelName: event.target.value }))}
-              />
-              <FieldDescription>{t("providers.channelNameHint", { name: formState.channelName || "channel-name" })}</FieldDescription>
-            </Field>
-
-            <div className="grid gap-4 sm:grid-cols-2">
+        <div className="border-b px-4 sm:px-6">
+          <TabsList
+            variant="line"
+            aria-label={t("providers.editChannel")}
+            className="w-full justify-start p-0 sm:w-fit"
+          >
+            <TabsTrigger
+              value="channel"
+              className="flex-auto px-2 font-semibold after:bottom-0 after:bg-primary sm:px-4 data-active:text-accent-foreground"
+            >
+              {en ? "Channel" : "渠道配置"}
+            </TabsTrigger>
+            <TabsTrigger
+              value="prices"
+              className="flex-auto px-2 font-semibold after:bottom-0 after:bg-primary sm:px-4 data-active:text-accent-foreground"
+            >
+              {en ? "Prices & multiplier" : "价格与倍率"}
+              {price?.binding && (
+                <span className="hidden max-w-24 truncate font-mono text-[11px] sm:inline">
+                  ×{price.rate}
+                </span>
+              )}
+            </TabsTrigger>
+          </TabsList>
+        </div>
+        <TabsContent value="channel" forceMount asChild>
+          <form
+            className="flex min-w-0 flex-col gap-5 px-4 py-5 data-[state=inactive]:hidden sm:px-6"
+            onSubmit={handleSubmit}
+          >
+            {formError ? (
+              <Alert variant="destructive">
+                <AlertTitle>{t("common.saveFailed")}</AlertTitle>
+                <AlertDescription>{formError}</AlertDescription>
+              </Alert>
+            ) : null}
+            <FieldGroup>
               <Field>
-                <FieldLabel>{t("providers.typeLabel")}</FieldLabel>
-                <SegmentedToggle
-                  value={formState.type}
-                  onChange={(value) => setFormState((current) => ({ ...current, type: value as ProviderFormState["type"] }))}
-                  options={[
-                    { value: "anthropic", label: "Anthropic" },
-                    { value: "openai", label: "OpenAI" },
-                  ]}
-                />
-              </Field>
-              <Field>
-                <FieldLabel htmlFor="pane-priority">{t("providers.priorityLabel")}</FieldLabel>
+                <FieldLabel htmlFor="pane-channel-name">{t("providers.channelNameLabel")}</FieldLabel>
                 <Input
-                  id="pane-priority"
-                  inputMode="numeric"
-                  value={formState.priority}
-                  onChange={(event) => setFormState((current) => ({ ...current, priority: event.target.value }))}
+                  id="pane-channel-name"
+                  value={formState.channelName}
+                  onChange={(event) => setFormState((current) => ({ ...current, channelName: event.target.value }))}
                 />
+                <FieldDescription>{t("providers.channelNameHint", { name: formState.channelName || "channel-name" })}</FieldDescription>
               </Field>
-            </div>
 
-            <Field>
-              <FieldLabel htmlFor="pane-target-url">{t("providers.targetUrlLabel")}</FieldLabel>
-              <Input
-                id="pane-target-url"
-                value={formState.targetBaseUrl}
-                readOnly={presetLocked}
-                aria-readonly={presetLocked}
-                className={cn(presetLocked && "cursor-not-allowed bg-muted/50 text-muted-foreground")}
-                onChange={(event) => setFormState((current) => ({ ...current, targetBaseUrl: event.target.value }))}
-              />
-              <FieldDescription>
-                {presetLocked
-                  ? t("providers.targetUrlPresetHint")
-                  : formState.type === "openai"
-                    ? t("providers.targetUrlOpenaiHint")
-                    : t("providers.targetUrlAnthropicHint")}
-              </FieldDescription>
-            </Field>
-
-            {renderAccountPoolRetry("pane-account-pool-retry")}
-
-            <Field>
-              <FieldLabel htmlFor="pane-auth-header">{t("providers.authMethodLabel")}</FieldLabel>
-              <Select
-                value={formState.authHeader}
-                onValueChange={(value) => setFormState((current) => ({ ...current, authHeader: value as ProviderFormState["authHeader"], apiKeyDirty: true, clearAuth: false }))}
-              >
-                <SelectTrigger id="pane-auth-header" className="w-full"><SelectValue placeholder={t("providers.selectAuthMethod")} /></SelectTrigger>
-                <SelectContent><SelectGroup>
-                  <SelectItem value="auto">{t("providers.authMethodAuto")}</SelectItem>
-                  <SelectItem value="x-api-key">x-api-key</SelectItem>
-                  <SelectItem value="authorization">Authorization: Bearer</SelectItem>
-                </SelectGroup></SelectContent>
-              </Select>
-            </Field>
-
-            <Field>
-              <FieldLabel htmlFor="pane-auth-value">{t("providers.credentialLabel")}</FieldLabel>
-              <div className="relative">
-                <Input
-                  id="pane-auth-value"
-                  type={showApiKey ? "text" : "password"}
-                  value={formState.apiKey}
-                  onChange={(event) => setFormState((current) => ({ ...current, apiKey: event.target.value, apiKeyDirty: true, clearAuth: false }))}
-                  placeholder={dialogMode === "edit" ? t("providers.noApiKey") : ""}
-                  className="pr-8"
-                />
-                <button
-                  type="button"
-                  tabIndex={-1}
-                  className="absolute right-2 top-1/2 -translate-y-1/2 text-muted-foreground transition-colors hover:text-foreground"
-                  onClick={() => setShowApiKey((v) => !v)}
-                  aria-label={showApiKey ? t("providers.hideApiKey") : t("providers.showApiKey")}
-                >
-                  {showApiKey ? <EyeOff className="size-4" /> : <Eye className="size-4" />}
-                </button>
-              </div>
-              {dialogMode === "edit" ? (
-                <button
-                  type="button"
-                  className="text-xs text-primary hover:underline self-start"
-                  onClick={() => setFormState((current) => ({ ...current, apiKey: "", apiKeyDirty: true, clearAuth: true }))}
-                >
-                  {t("providers.clearAuth")}
-                </button>
-              ) : null}
-            </Field>
-
-            {/* Models as chips */}
-            <Field>
-              <FieldLabel>{t("providers.modelsLabel")}</FieldLabel>
-              <div className="flex flex-wrap items-center gap-1.5">
-                {formState.models.filter((r) => r.model.trim() !== "").map((row) => (
-                  <span
-                    key={row.id}
-                    className="inline-flex max-w-full items-center gap-1 break-all rounded-lg border border-[#cfe8ea] bg-[#eef8f8] px-2.5 py-1 text-xs text-[#0c7c86]"
-                  >
-                    {row.model}
-                    <button
-                      type="button"
-                      className="text-[#0c7c86]/60 transition-colors hover:text-destructive"
-                      onClick={() => removeModelRow(row.id)}
-                      aria-label={t("providers.removeModel")}
-                    >
-                      <X className="size-3" />
-                    </button>
-                  </span>
-                ))}
-                <div className="flex items-center gap-1">
-                  <input
-                    className="w-28 rounded-lg border border-dashed border-[#cdd9d9] bg-transparent px-2.5 py-1 text-xs text-muted-foreground outline-none placeholder:text-muted-foreground/50 focus:ring-0"
-                    placeholder={t("providers.addButton")}
-                    onKeyDown={(event) => {
-                      if (event.key === "Enter") {
-                        event.preventDefault();
-                        const target = event.target as HTMLInputElement;
-                        if (target.value.trim()) {
-                          addModelRow();
-                          target.value = "";
-                        }
-                      }
-                    }}
+              <div className="grid gap-4 sm:grid-cols-2">
+                <Field>
+                  <FieldLabel>{t("providers.typeLabel")}</FieldLabel>
+                  <SegmentedToggle
+                    value={formState.type}
+                    onChange={(value) => setFormState((current) => ({ ...current, type: value as ProviderFormState["type"] }))}
+                    options={[
+                      { value: "anthropic", label: "Anthropic" },
+                      { value: "openai", label: "OpenAI" },
+                    ]}
                   />
-                  <Button type="button" variant="ghost" size="sm" onClick={addModelRow}>
-                    <Plus data-icon="inline-start" />
-                    {t("providers.addButton")}
+                </Field>
+                <Field>
+                  <FieldLabel htmlFor="pane-priority">{t("providers.priorityLabel")}</FieldLabel>
+                  <Input
+                    id="pane-priority"
+                    inputMode="numeric"
+                    value={formState.priority}
+                    onChange={(event) => setFormState((current) => ({ ...current, priority: event.target.value }))}
+                  />
+                </Field>
+              </div>
+
+              <Field>
+                <FieldLabel htmlFor="pane-target-url">{t("providers.targetUrlLabel")}</FieldLabel>
+                <Input
+                  id="pane-target-url"
+                  value={formState.targetBaseUrl}
+                  readOnly={presetLocked}
+                  aria-readonly={presetLocked}
+                  className={cn(presetLocked && "cursor-not-allowed bg-muted/50 text-muted-foreground")}
+                  onChange={(event) => setFormState((current) => ({ ...current, targetBaseUrl: event.target.value }))}
+                />
+                <FieldDescription>
+                  {presetLocked
+                    ? t("providers.targetUrlPresetHint")
+                    : formState.type === "openai"
+                      ? t("providers.targetUrlOpenaiHint")
+                      : t("providers.targetUrlAnthropicHint")}
+                </FieldDescription>
+              </Field>
+
+              {renderAccountPoolRetry("pane-account-pool-retry")}
+
+              <Field>
+                <FieldLabel htmlFor="pane-auth-header">{t("providers.authMethodLabel")}</FieldLabel>
+                <Select
+                  value={formState.authHeader}
+                  onValueChange={(value) => setFormState((current) => ({ ...current, authHeader: value as ProviderFormState["authHeader"], apiKeyDirty: true, clearAuth: false }))}
+                >
+                  <SelectTrigger id="pane-auth-header" className="w-full"><SelectValue placeholder={t("providers.selectAuthMethod")} /></SelectTrigger>
+                  <SelectContent><SelectGroup>
+                    <SelectItem value="auto">{t("providers.authMethodAuto")}</SelectItem>
+                    <SelectItem value="x-api-key">x-api-key</SelectItem>
+                    <SelectItem value="authorization">Authorization: Bearer</SelectItem>
+                  </SelectGroup></SelectContent>
+                </Select>
+              </Field>
+
+              <Field>
+                <FieldLabel htmlFor="pane-auth-value">{t("providers.credentialLabel")}</FieldLabel>
+                <div className="relative">
+                  <Input
+                    id="pane-auth-value"
+                    type={showApiKey ? "text" : "password"}
+                    value={formState.apiKey}
+                    onChange={(event) => setFormState((current) => ({ ...current, apiKey: event.target.value, apiKeyDirty: true, clearAuth: false }))}
+                    placeholder={dialogMode === "edit" ? t("providers.noApiKey") : ""}
+                    className="pr-8"
+                  />
+                  <button
+                    type="button"
+                    tabIndex={-1}
+                    className="absolute right-2 top-1/2 -translate-y-1/2 text-muted-foreground transition-colors hover:text-foreground"
+                    onClick={() => setShowApiKey((v) => !v)}
+                    aria-label={showApiKey ? t("providers.hideApiKey") : t("providers.showApiKey")}
+                  >
+                    {showApiKey ? <EyeOff className="size-4" /> : <Eye className="size-4" />}
+                  </button>
+                </div>
+                {dialogMode === "edit" ? (
+                  <button
+                    type="button"
+                    className="text-xs text-primary hover:underline self-start"
+                    onClick={() => setFormState((current) => ({ ...current, apiKey: "", apiKeyDirty: true, clearAuth: true }))}
+                  >
+                    {t("providers.clearAuth")}
+                  </button>
+                ) : null}
+              </Field>
+
+              {/* Models as chips */}
+              <Field>
+                <FieldLabel>{t("providers.modelsLabel")}</FieldLabel>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {formState.models.filter((r) => r.model.trim() !== "").map((row) => (
+                    <span
+                      key={row.id}
+                      className="inline-flex max-w-full items-center gap-1 break-all rounded-lg border border-[#cfe8ea] bg-[#eef8f8] px-2.5 py-1 text-xs text-[#0c7c86]"
+                    >
+                      {row.model}
+                      <button
+                        type="button"
+                        className="text-[#0c7c86]/60 transition-colors hover:text-destructive"
+                        onClick={() => removeModelRow(row.id)}
+                        aria-label={t("providers.removeModel")}
+                      >
+                        <X className="size-3" />
+                      </button>
+                    </span>
+                  ))}
+                  <div className="flex items-center gap-1">
+                    <input
+                      className="w-28 rounded-lg border border-dashed border-[#cdd9d9] bg-transparent px-2.5 py-1 text-xs text-muted-foreground outline-none placeholder:text-muted-foreground/50 focus:ring-0"
+                      placeholder={t("providers.addButton")}
+                      onKeyDown={(event) => {
+                        if (event.key === "Enter") {
+                          event.preventDefault();
+                          const target = event.target as HTMLInputElement;
+                          if (target.value.trim()) {
+                            addModelRow();
+                            target.value = "";
+                          }
+                        }
+                      }}
+                    />
+                    <Button type="button" variant="ghost" size="sm" onClick={addModelRow}>
+                      <Plus data-icon="inline-start" />
+                      {t("providers.addButton")}
+                    </Button>
+                  </div>
+                  <Button type="button" variant="ghost" size="sm" onClick={() => void openSyncDialog()} disabled={!formState.targetBaseUrl.trim()}>
+                    <Download data-icon="inline-start" />
+                    {t("providers.syncButton")}
                   </Button>
                 </div>
-                <Button type="button" variant="ghost" size="sm" onClick={() => void openSyncDialog()} disabled={!formState.targetBaseUrl.trim()}>
-                  <Download data-icon="inline-start" />
-                  {t("providers.syncButton")}
-                </Button>
-              </div>
-              <div className="mt-2 flex items-start gap-2 rounded-[10px] border border-input bg-muted/30 px-3 py-2">
-                <Checkbox
-                  id="pane-auto-sync-models"
-                  checked={formState.autoSyncModels}
-                  onCheckedChange={(checked) =>
-                    setFormState((current) => ({ ...current, autoSyncModels: checked === true }))
-                  }
-                  className="mt-0.5"
-                />
-                <label htmlFor="pane-auto-sync-models" className="cursor-pointer select-none">
-                  <span className="block text-[13px] font-medium text-foreground">
-                    {t("providers.autoSyncModelsLabel")}
-                  </span>
-                  <span className="mt-0.5 block text-[11.5px] leading-snug text-muted-foreground">
-                    {t("providers.autoSyncModelsHint")}
-                  </span>
-                </label>
-              </div>
-            </Field>
-
-            {formState.type === "openai" ? (
-              <Field>
-                <FieldLabel>{t("providers.responsesModeLabel")}</FieldLabel>
-                <SegmentedToggle
-                  value={formState.responsesMode}
-                  onChange={(value) => setFormState((current) => ({ ...current, responsesMode: value as OpenAiResponsesMode }))}
-                  options={[
-                    { value: "native", label: t("providers.responsesModeNative") },
-                    { value: "chat_compat", label: t("providers.responsesModeChatCompat") },
-                    { value: "disabled", label: t("providers.responsesModeDisabled") },
-                  ]}
-                />
-              </Field>
-            ) : null}
-
-            {formState.type === "anthropic" ? (
-              <Field>
-                <FieldLabel>{t("providers.claudeCodeCompatLabel")}</FieldLabel>
-                <div className="flex items-start gap-2 rounded-[10px] border border-input bg-muted/30 px-3 py-2">
+                <div className="mt-2 flex items-start gap-2 rounded-[10px] border border-input bg-muted/30 px-3 py-2">
                   <Checkbox
-                    id="pane-claude-code-compat"
-                    checked={formState.claudeCodeCompat}
+                    id="pane-auto-sync-models"
+                    checked={formState.autoSyncModels}
                     onCheckedChange={(checked) =>
-                      setFormState((current) => ({ ...current, claudeCodeCompat: checked === true }))
+                      setFormState((current) => ({ ...current, autoSyncModels: checked === true }))
                     }
                     className="mt-0.5"
                   />
-                  <label htmlFor="pane-claude-code-compat" className="cursor-pointer select-none">
+                  <label htmlFor="pane-auto-sync-models" className="cursor-pointer select-none">
                     <span className="block text-[13px] font-medium text-foreground">
-                      {t("providers.claudeCodeCompatCheckboxLabel")}
+                      {t("providers.autoSyncModelsLabel")}
                     </span>
                     <span className="mt-0.5 block text-[11.5px] leading-snug text-muted-foreground">
-                      {t("providers.claudeCodeCompatHint")}
+                      {t("providers.autoSyncModelsHint")}
                     </span>
                   </label>
                 </div>
               </Field>
-            ) : null}
 
-            <Field>
-              <FieldLabel>{t("providers.routingVisibilityLabel")}</FieldLabel>
-              <SegmentedToggle
-                value={formState.routingVisibility}
-                onChange={(value) => setFormState((current) => ({ ...current, routingVisibility: value as RoutingVisibility }))}
-                options={[
-                  { value: "direct", label: t("providers.routingVisibilityDirect") },
-                  { value: "explicit_only", label: t("providers.routingVisibilityExplicitOnly") },
-                ]}
-              />
-              <FieldDescription>{t("providers.routingVisibilityHint")}</FieldDescription>
-            </Field>
+              {formState.type === "openai" ? (
+                <Field>
+                  <FieldLabel>{t("providers.responsesModeLabel")}</FieldLabel>
+                  <SegmentedToggle
+                    value={formState.responsesMode}
+                    onChange={(value) => setFormState((current) => ({ ...current, responsesMode: value as OpenAiResponsesMode }))}
+                    options={[
+                      { value: "native", label: t("providers.responsesModeNative") },
+                      { value: "chat_compat", label: t("providers.responsesModeChatCompat") },
+                      { value: "disabled", label: t("providers.responsesModeDisabled") },
+                    ]}
+                  />
+                </Field>
+              ) : null}
 
-            <Field>
-              <FieldLabel htmlFor="pane-system-prompt">{t("providers.systemPromptLabel")}</FieldLabel>
-              <Textarea
-                id="pane-system-prompt"
-                rows={3}
-                value={formState.systemPrompt}
-                onChange={(event) => setFormState((current) => ({ ...current, systemPrompt: event.target.value }))}
-              />
-              <FieldDescription>{t("providers.systemPromptHint")}</FieldDescription>
-            </Field>
+              {formState.type === "anthropic" ? (
+                <Field>
+                  <FieldLabel>{t("providers.claudeCodeCompatLabel")}</FieldLabel>
+                  <div className="flex items-start gap-2 rounded-[10px] border border-input bg-muted/30 px-3 py-2">
+                    <Checkbox
+                      id="pane-claude-code-compat"
+                      checked={formState.claudeCodeCompat}
+                      onCheckedChange={(checked) =>
+                        setFormState((current) => ({ ...current, claudeCodeCompat: checked === true }))
+                      }
+                      className="mt-0.5"
+                    />
+                    <label htmlFor="pane-claude-code-compat" className="cursor-pointer select-none">
+                      <span className="block text-[13px] font-medium text-foreground">
+                        {t("providers.claudeCodeCompatCheckboxLabel")}
+                      </span>
+                      <span className="mt-0.5 block text-[11.5px] leading-snug text-muted-foreground">
+                        {t("providers.claudeCodeCompatHint")}
+                      </span>
+                    </label>
+                  </div>
+                </Field>
+              ) : null}
 
-            <Field>
-              <FieldLabel htmlFor="pane-extra-fields">{t("providers.extraFieldsLabel")}</FieldLabel>
-              <Textarea
-                id="pane-extra-fields"
-                rows={2}
-                value={formState.extraFieldsJson}
-                onChange={(event) => setFormState((current) => ({ ...current, extraFieldsJson: event.target.value }))}
-                placeholder='{"vendor": "internal"}'
-                className="text-xs"
-              />
-              <FieldDescription>{t("providers.extraFieldsHint")}</FieldDescription>
-            </Field>
-          </FieldGroup>
+              <Field>
+                <FieldLabel>{t("providers.routingVisibilityLabel")}</FieldLabel>
+                <SegmentedToggle
+                  value={formState.routingVisibility}
+                  onChange={(value) => setFormState((current) => ({ ...current, routingVisibility: value as RoutingVisibility }))}
+                  options={[
+                    { value: "direct", label: t("providers.routingVisibilityDirect") },
+                    { value: "explicit_only", label: t("providers.routingVisibilityExplicitOnly") },
+                  ]}
+                />
+                <FieldDescription>{t("providers.routingVisibilityHint")}</FieldDescription>
+              </Field>
 
-          {/* Bottom: save */}
-          <div className="flex items-center justify-end border-t border-border pt-4">
-            <Button type="submit" size="sm" disabled={submitPending}>
-              {submitPending ? t("common.saving") : t("common.save")}
-            </Button>
-          </div>
-        </div>
-      </form>
+              <Field>
+                <FieldLabel htmlFor="pane-system-prompt">{t("providers.systemPromptLabel")}</FieldLabel>
+                <Textarea
+                  id="pane-system-prompt"
+                  rows={3}
+                  value={formState.systemPrompt}
+                  onChange={(event) => setFormState((current) => ({ ...current, systemPrompt: event.target.value }))}
+                />
+                <FieldDescription>{t("providers.systemPromptHint")}</FieldDescription>
+              </Field>
+
+              <Field>
+                <FieldLabel htmlFor="pane-extra-fields">{t("providers.extraFieldsLabel")}</FieldLabel>
+                <Textarea
+                  id="pane-extra-fields"
+                  rows={2}
+                  value={formState.extraFieldsJson}
+                  onChange={(event) => setFormState((current) => ({ ...current, extraFieldsJson: event.target.value }))}
+                  placeholder='{"vendor": "internal"}'
+                  className="text-xs"
+                />
+                <FieldDescription>{t("providers.extraFieldsHint")}</FieldDescription>
+              </Field>
+            </FieldGroup>
+
+            {/* Bottom: save */}
+            <div className="flex items-center justify-end border-t border-border pt-4">
+              <Button type="submit" size="sm" disabled={submitPending}>
+                {submitPending ? t("common.saving") : t("common.save")}
+              </Button>
+            </div>
+          </form>
+        </TabsContent>
+        <TabsContent
+          value="prices"
+          forceMount
+          className="min-w-0 px-4 py-5 data-[state=inactive]:hidden sm:px-6"
+        >
+          {hasSourceChanges ? (
+            <Alert>
+              <AlertTitle>
+                {en ? "Save channel changes first" : "请先保存渠道变更"}
+              </AlertTitle>
+              <AlertDescription>
+                {en
+                  ? "Save changes to the name, URL, protocol, credentials or models, then reopen the channel. Changing upstream credentials or URL may require a new binding."
+                  : "请保存名称、地址、协议、凭据或模型变更后重新打开此渠道。修改上游凭据或地址后可能需要重新绑定价格源。"}
+              </AlertDescription>
+            </Alert>
+          ) : priceError || (prices && !price) ? (
+            <Alert variant="destructive">
+              <AlertTitle>
+                {en ? "Could not load channel prices" : "无法加载渠道价格"}
+              </AlertTitle>
+              <AlertDescription className="break-all">
+                {priceError}
+              </AlertDescription>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                className="mt-2 w-fit"
+                onClick={() => void loadPrices()}
+              >
+                {t("common.refresh")}
+              </Button>
+            </Alert>
+          ) : prices && price ? (
+            <ChannelPriceSettings
+              key={price.uuid}
+              current={price}
+              rows={prices.rows.filter((row) => row.channel === channel)}
+              settings={prices.settings}
+              onChange={loadPrices}
+              onUnauthorized={onUnauthorized}
+            />
+          ) : (
+            <Skeleton className="h-44 w-full" />
+          )}
+        </TabsContent>
+      </Tabs>
     )
   }
 
@@ -1261,6 +1433,24 @@ export function ProvidersPage({
                   </SelectGroup></SelectContent>
                 </Select>
               </div>
+              {priceError && (
+                <div
+                  role="alert"
+                  className="flex flex-wrap items-center justify-between gap-2 border-b px-4 py-2 text-xs text-destructive sm:px-5"
+                >
+                  {en
+                    ? "Prices and renewal flags may be out of date."
+                    : "价格和续费标记未能刷新。"}
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    onClick={() => void loadPrices()}
+                  >
+                    {t("common.refresh")}
+                  </Button>
+                </div>
+              )}
               <div className="flex flex-1 flex-col overflow-auto">
                 {displayedProviders.length === 0 ? (
                   <div className="flex h-full min-h-[200px] items-center justify-center text-xs text-muted-foreground">
@@ -1271,57 +1461,104 @@ export function ProvidersPage({
                     const selected =
                       dialogOpen && dialogMode === "edit" && activeProvider?.channelName === provider.channelName
                     const testResult = testResults.get(provider.channelName)
+                    const renewal = channelPrices.get(
+                      provider.channelName
+                    )?.renewal
                     return (
-                      <button
-                        type="button"
+                      <div
                         key={provider.channelName}
-                        onClick={() => void openEditDialog(provider)}
                         className={cn(
-                          "block w-full border-b border-l-[3px] border-border/60 px-5 py-4 text-left transition-colors",
-                          selected ? "border-l-primary bg-accent/50" : "border-l-transparent hover:bg-accent/30",
-                          !provider.enabled && "opacity-60",
+                          "min-w-0 border-b border-l-[3px] border-border/60 transition-colors",
+                          selected
+                            ? "border-l-primary bg-accent/50"
+                            : "border-l-transparent hover:bg-accent/30"
                         )}
                       >
-                        <div className="flex flex-wrap items-center gap-2.5 break-all">
-                          <span
-                            className="h-2 w-2 shrink-0 rounded-full"
-                            style={{ background: provider.enabled ? "var(--lrs-success)" : "var(--lrs-faint)" }}
-                          />
-                          <span className="text-[14px] font-bold">{provider.channelName}</span>
-                          <span className="rounded-md bg-accent px-2 py-0.5 text-[10.5px] font-semibold text-accent-foreground">
-                            {typeLabels[provider.type] ?? provider.type}
-                          </span>
-                          {provider.routingVisibility === "explicit_only" ? (
-                            <span className="rounded-md bg-muted px-2 py-0.5 text-[10.5px] font-semibold text-muted-foreground">
-                              backend-only
-                            </span>
-                          ) : null}
-                          {testResult ? (
+                        <button
+                          type="button"
+                          onClick={() => void openEditDialog(provider)}
+                          className={cn(
+                            "block w-full px-5 py-4 text-left focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset",
+                            !provider.enabled && "opacity-60"
+                          )}
+                        >
+                          <div className="flex flex-wrap items-center gap-2.5 break-all">
                             <span
-                              className="h-1.5 w-1.5 rounded-full"
-                              title={testResult.message}
-                              style={{ background: testResult.status === "ok" ? "var(--lrs-success)" : "var(--lrs-danger)" }}
+                              className="h-2 w-2 shrink-0 rounded-full"
+                              style={{ background: provider.enabled ? "var(--lrs-success)" : "var(--lrs-faint)" }}
                             />
-                          ) : null}
-                          <span className="ml-auto font-mono text-[11px] text-muted-foreground">priority {provider.priority}</span>
-                        </div>
-                        <div className="mt-1.5 break-all font-mono text-[11px] text-muted-foreground">{provider.targetBaseUrl}</div>
-                        {provider.models.length ? (
-                          <div className="mt-2 flex flex-wrap gap-1.5">
-                            {provider.models.slice(0, 4).map((m) => (
-                              <span
-                                key={m.model}
-                                className="max-w-full break-all rounded-md border border-border bg-muted px-2 py-0.5 font-mono text-[10px] text-muted-foreground"
-                              >
-                                {m.model}
+                            <span className="text-[14px] font-bold">{provider.channelName}</span>
+                            <span className="rounded-md bg-accent px-2 py-0.5 text-[10.5px] font-semibold text-accent-foreground">
+                              {typeLabels[provider.type] ?? provider.type}
+                            </span>
+                            {provider.routingVisibility === "explicit_only" ? (
+                              <span className="rounded-md bg-muted px-2 py-0.5 text-[10.5px] font-semibold text-muted-foreground">
+                                backend-only
                               </span>
-                            ))}
-                            {provider.models.length > 4 ? (
-                              <span className="text-[10px] text-muted-foreground">+{provider.models.length - 4}</span>
                             ) : null}
+                            {testResult ? (
+                              <span
+                                className="h-1.5 w-1.5 rounded-full"
+                                title={testResult.message}
+                                style={{ background: testResult.status === "ok" ? "var(--lrs-success)" : "var(--lrs-danger)" }}
+                              />
+                            ) : null}
+                            <span className="ml-auto font-mono text-[11px] text-muted-foreground">priority {provider.priority}</span>
                           </div>
-                        ) : null}
-                      </button>
+                          <div className="mt-1.5 break-all font-mono text-[11px] text-muted-foreground">{provider.targetBaseUrl}</div>
+                          {provider.models.length ? (
+                            <div className="mt-2 flex flex-wrap gap-1.5">
+                              {provider.models.slice(0, 4).map((m) => (
+                                <span
+                                  key={m.model}
+                                  className="max-w-full break-all rounded-md border border-border bg-muted px-2 py-0.5 font-mono text-[10px] text-muted-foreground"
+                                >
+                                  {m.model}
+                                </span>
+                              ))}
+                              {provider.models.length > 4 ? (
+                                <span className="text-[10px] text-muted-foreground">+{provider.models.length - 4}</span>
+                              ) : null}
+                            </div>
+                          ) : null}
+                        </button>
+                        {renewal && (
+                          <div className="flex flex-wrap items-center justify-between gap-2 px-5 pb-3">
+                            <div className="flex items-center gap-1">
+                              <span className="rounded-md bg-lrs-warn-bg px-2 py-0.5 text-[11px] font-semibold text-lrs-warn">
+                                {en ? "Renewal needed" : "待续费"}
+                              </span>
+                              <InfoHint
+                                label={en ? "Renewal needed" : "待续费"}
+                                description={
+                                  en
+                                    ? "Check the upstream balance or subscription before clearing. This clears the flag only and does not make a payment."
+                                    : "请先核对上游余额或订阅状态。清除只会移除标记，不会发起支付。"
+                                }
+                              />
+                            </div>
+                            <Button
+                              type="button"
+                              variant="outline"
+                              size="xs"
+                              disabled={Boolean(clearing)}
+                              aria-label={
+                                en
+                                  ? `Clear renewal flag for ${provider.channelName}`
+                                  : `清除 ${provider.channelName} 的续费标记`
+                              }
+                              onClick={() =>
+                                void handleClearRenewal(provider.channelName)
+                              }
+                            >
+                              {clearing === provider.channelName && (
+                                <RefreshCw className="motion-safe:animate-spin" />
+                              )}
+                              {en ? "Clear flag" : "清除标记"}
+                            </Button>
+                          </div>
+                        )}
+                      </div>
                     )
                   })
                 )}

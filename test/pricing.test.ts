@@ -159,6 +159,20 @@ describe('pricing', () => {
     expect(cost.cache_write_cost).toBeCloseTo(6.25, 12);
   });
 
+  it('uses a fixed fee only for a successful request and retains token buckets', async () => {
+    pricingModule = await import('../src/pricing');
+    const usage = { input_tokens: 1000, output_tokens: 100, cache_read_input_tokens: 100, cache_creation_input_tokens: 200 };
+    const pricing = { input: 10, output: 20, cache_read: 1, cache_write: 12.5, perRequest: 0.25 };
+
+    expect(pricingModule.calculateCostWithPricing(usage, pricing, 'anthropic', 201)).toMatchObject({
+      total_cost: 0.25, input_cost: 0, output_cost: 0, cache_read_cost: 0, cache_write_cost: 0,
+      uncached_input_tokens: 1000, cache_read_tokens: 100, cache_write_tokens: 200,
+    });
+    expect(pricingModule.calculateCostWithPricing(usage, pricing, 'anthropic', 502).total_cost).toBe(0);
+    expect(pricingModule.calculateCostWithPricing(usage, pricing, 'anthropic', null).total_cost).toBe(0);
+    expect(pricingModule.calculateCostWithPricing(usage, { ...pricing, perRequest: 0 }, 'anthropic', 200).total_cost).toBe(0);
+  });
+
   it('derives openai cached prompt price but never charges for cache writes', async () => {
     pricingModule = await import('../src/pricing');
     pricingModule.__setPricingCacheForTests(new Map([

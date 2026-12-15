@@ -1,11 +1,14 @@
+import { getChannelQuote } from './channel-prices';
 import { calculateCostWithPricing, ensurePricingLoaded, getModelPricing, type CostBreakdown, type ModelPricing } from './pricing';
+import type { BunSQLiteDatabase } from 'drizzle-orm/bun-sqlite';
 import { detectRequestKindForProvider } from './providers';
 import type { DetectedRequestKind } from './providers';
 import { createDbClient } from './db/client';
 import { getDatabaseUrl, getDbDriver } from './db/config';
 import { isTrustedTestDatabaseUrl } from './db/test-database';
 
-import { consoleRequests, consoleApiKeys } from './db/schema';
+import { consoleRequests } from './db/schema';
+import { consoleRequests as sqliteRequests, consoleApiKeys as sqliteApiKeys } from './db/schema.sqlite';
 import { eq, desc, asc, and, or, sql, count, gte, lte, isNotNull, isNull, like, notInArray, type SQL } from 'drizzle-orm';
 import { elapsedPerfMs, getMaxPerfPhase, nowPerfMs, shouldLogBackgroundPerf } from './perf-detail';
 import { recordBackgroundPerfSample } from './perf-monitor';
@@ -54,8 +57,11 @@ export interface ResponseUsageForConsole {
   cost?: number;
   cost_breakdown?: CostBreakdown;
   cost_pricing?: ModelPricing;
-  /** 实际用于取价的模型 ID（上游返回的模型名对不上价目表时会回退到请求模型）。 */
+  /** 实际用于取价的模型 ID。 */
   cost_pricing_model?: string;
+  cost_pricing_source?: string;
+  cost_pricing_rate?: number;
+  cost_pricing_version?: number;
   estimated?: boolean;
 }
 
@@ -534,23 +540,43 @@ export function getEffectivePricing(
   return null;
 }
 
-// Cost is computed from the price effective when the request ran. Prefer the snapshot
-// persisted on the row (cost_pricing_json); fall back to current pricing for legacy rows
-// recorded before the snapshot column existed.
+interface RequestPrice extends ResolvedPricing {
+  source?: string;
+  rate?: number;
+  version?: number;
+}
+
+interface RequestPricingSnapshot {
+  cost: RequestPrice | null;
+  quota: RequestPrice | null;
+}
+
+function readPricingSnapshot(json: string | null): RequestPricingSnapshot | ModelPricing | null {
+  const snapshot = parseJson<RequestPricingSnapshot | ModelPricing>(json);
+  if (!snapshot || typeof snapshot !== 'object') return null;
+  if ('cost' in snapshot && 'quota' in snapshot) return snapshot;
+  return 'input' in snapshot && typeof snapshot.input === 'number' && typeof snapshot.output === 'number'
+    ? snapshot
+    : null;
+}
+
 function resolveRowPricing(
-  costPricingJson: string | null | undefined,
+  costPricingJson: string | null,
   routePrefix: string,
   models: string[],
   overrides?: Map<string, ModelMetadataOverride>,
-): ResolvedPricing | null {
-  const resolved = getEffectivePricing(routePrefix, models, overrides);
-  const snapshot = parseJson<ModelPricing>(costPricingJson ?? null);
-  if (snapshot && typeof snapshot.input === 'number' && typeof snapshot.output === 'number') {
-    // 价格用落库的快照（写入时生效的价，不受后来改价影响）；模型 ID 只是给页面标注
-    // "这条按谁的价算"，快照没存模型名，按同一套候选顺序推一个出来即可。
-    return { pricing: snapshot, model: resolved?.model ?? models[0] ?? '' };
-  }
-  return resolved;
+): RequestPrice | null {
+  const snapshot = readPricingSnapshot(costPricingJson);
+  if (snapshot && 'cost' in snapshot) return snapshot.cost;
+
+  // Legacy rows use the old manual/catalog lookup; never apply a new channel quote to them.
+  const legacy = getEffectivePricing(routePrefix, models, overrides);
+  return snapshot ? { pricing: snapshot, model: legacy?.model ?? models[0] ?? '' } : legacy;
+}
+
+function getForwardedModel(requestModel: string, forwardedSummaryJson: string | null): string {
+  const summary = parseJson<PayloadSummaryForConsole>(forwardedSummaryJson);
+  return summary?.model?.trim() || requestModel.trim();
 }
 
 function getClientLabel(kind: string): string {
@@ -636,11 +662,25 @@ function isUsageCacheHit(
     : usage.cache_read_input_tokens > 0;
 }
 
+function getUsageRowCosts(row: ConsoleUsageRow, overrides: Map<string, ModelMetadataOverride>) {
+  const pricing = resolveRowPricing(
+    row.cost_pricing_json,
+    row.route_prefix,
+    getPricingModelCandidates(row.response_model, row.request_model),
+    overrides,
+  )?.pricing;
+  const cost = calculateCostWithPricing(row, pricing, row.upstream_type, row.response_status);
+  const readTokens = row.cache_read_input_tokens + row.cached_input_tokens;
+  const savings = pricing && pricing.perRequest == null && readTokens > 0
+    ? (readTokens / 1_000_000) * Math.max(0, pricing.input - (pricing.cache_read ?? 0))
+    : 0;
+  return { cost, savings };
+}
+
 function updateUsageAccumulator(
   accumulator: UsageAccumulator,
   row: ConsoleUsageRow,
-  model: string,
-  overrides?: Map<string, ModelMetadataOverride>,
+  { cost, savings }: ReturnType<typeof getUsageRowCosts>,
 ) {
   accumulator.requests += 1;
   if (row.response_status != null && row.response_status >= 400) {
@@ -662,38 +702,12 @@ function updateUsageAccumulator(
   accumulator.total_tokens += row.total_tokens;
   accumulator.last_seen_at = Math.max(accumulator.last_seen_at, row.created_at);
 
-  if (model) {
-    const pricingInfo = resolveRowPricing(
-      row.cost_pricing_json,
-      row.route_prefix,
-      getPricingModelCandidates(row.response_model, row.request_model),
-      overrides,
-    );
-    const cost = calculateCostWithPricing({
-      input_tokens: row.input_tokens,
-      output_tokens: row.output_tokens,
-      cache_creation_input_tokens: row.cache_creation_input_tokens,
-      cache_read_input_tokens: row.cache_read_input_tokens,
-      cached_input_tokens: row.cached_input_tokens,
-      ephemeral_5m_input_tokens: row.ephemeral_5m_input_tokens,
-      ephemeral_1h_input_tokens: row.ephemeral_1h_input_tokens,
-    }, pricingInfo?.pricing, row.upstream_type);
-
-    accumulator.total_cost += cost.total_cost;
-    accumulator.total_input_cost += cost.input_cost;
-    accumulator.total_output_cost += cost.output_cost;
-    accumulator.total_cache_read_cost += cost.cache_read_cost;
-    accumulator.total_cache_write_cost += cost.cache_write_cost;
-
-    if (pricingInfo?.pricing && pricingInfo.pricing.input != null) {
-      const readTokens = (row.cache_read_input_tokens || 0) + (row.cached_input_tokens || 0);
-      const cacheReadRate = pricingInfo.pricing.cache_read ?? 0;
-      if (readTokens > 0 && pricingInfo.pricing.input > cacheReadRate) {
-        const savings = (readTokens / 1_000_000) * (pricingInfo.pricing.input - cacheReadRate);
-        accumulator.total_cost_savings += savings;
-      }
-    }
-  }
+  accumulator.total_cost += cost.total_cost;
+  accumulator.total_input_cost += cost.input_cost;
+  accumulator.total_output_cost += cost.output_cost;
+  accumulator.total_cache_read_cost += cost.cache_read_cost;
+  accumulator.total_cache_write_cost += cost.cache_write_cost;
+  accumulator.total_cost_savings += savings;
 
   const firstChunkLatency = row.first_chunk_at == null ? null : row.first_chunk_at - row.created_at;
   const firstTokenLatency = row.first_token_at == null ? null : row.first_token_at - row.created_at;
@@ -916,18 +930,19 @@ async function buildUsageStats(filters?: ConsoleQueryFilters): Promise<ConsoleUs
       failovers += 1;
     }
 
-    updateUsageAccumulator(overviewAccumulator, row, model, overrides);
+    const rowCosts = getUsageRowCosts(row, overrides);
+    updateUsageAccumulator(overviewAccumulator, row, rowCosts);
 
     const routeAccumulator = routeMap.get(row.route_prefix) ?? createUsageAccumulator();
-    updateUsageAccumulator(routeAccumulator, row, model, overrides);
+    updateUsageAccumulator(routeAccumulator, row, rowCosts);
     routeMap.set(row.route_prefix, routeAccumulator);
 
     const modelAccumulator = modelMap.get(model) ?? createUsageAccumulator();
-    updateUsageAccumulator(modelAccumulator, row, model, overrides);
+    updateUsageAccumulator(modelAccumulator, row, rowCosts);
     modelMap.set(model, modelAccumulator);
 
     const clientAccumulator = clientMap.get(clientBucketKey) ?? createUsageAccumulator();
-    updateUsageAccumulator(clientAccumulator, row, model, overrides);
+    updateUsageAccumulator(clientAccumulator, row, rowCosts);
     clientMap.set(clientBucketKey, clientAccumulator);
 
     const bucketStart = floorToUsageBucket(row.created_at, bucketSizeMs);
@@ -940,33 +955,8 @@ async function buildUsageStats(filters?: ConsoleQueryFilters): Promise<ConsoleUs
     if (isUsageCacheHit(row.upstream_type, row)) {
       point.cache_hits += 1;
     }
-    if (model) {
-      const pricingInfo = resolveRowPricing(
-        row.cost_pricing_json,
-        row.route_prefix,
-        getPricingModelCandidates(row.response_model, row.request_model),
-        overrides,
-      );
-      const cost = calculateCostWithPricing({
-        input_tokens: row.input_tokens,
-        output_tokens: row.output_tokens,
-        cache_creation_input_tokens: row.cache_creation_input_tokens,
-        cache_read_input_tokens: row.cache_read_input_tokens,
-        cached_input_tokens: row.cached_input_tokens,
-        ephemeral_5m_input_tokens: row.ephemeral_5m_input_tokens,
-        ephemeral_1h_input_tokens: row.ephemeral_1h_input_tokens,
-      }, pricingInfo?.pricing, row.upstream_type);
-      point.total_cost += cost.total_cost;
-
-      if (pricingInfo?.pricing && pricingInfo.pricing.input != null) {
-        const readTokens = (row.cache_read_input_tokens || 0) + (row.cached_input_tokens || 0);
-        const cacheReadRate = pricingInfo.pricing.cache_read ?? 0;
-        if (readTokens > 0 && pricingInfo.pricing.input > cacheReadRate) {
-          const savings = (readTokens / 1_000_000) * (pricingInfo.pricing.input - cacheReadRate);
-          point.cost_savings += savings;
-        }
-      }
-    }
+    point.total_cost += rowCosts.cost.total_cost;
+    point.cost_savings += rowCosts.savings;
     timeSeriesMap.set(bucketStart, point);
   }
 
@@ -1347,20 +1337,18 @@ function toUsage(row: Pick<ConsoleRequestRow,
 }
 
 function withCalculatedUsage(
-  requestModel: string,
-  responseUsage: ResponseUsageForConsole,
+  row: ConsoleRequestListRow,
   upstreamType: UpstreamTypeForConsole,
-  routePrefix: string,
   overrides?: Map<string, ModelMetadataOverride>,
-  costPricingJson?: string | null,
 ): ResponseUsageForConsole {
+  const responseUsage = toUsage(row);
   const resolved = resolveRowPricing(
-    costPricingJson,
-    routePrefix,
-    getPricingModelCandidates(responseUsage.model, requestModel),
+    row.cost_pricing_json ?? null,
+    row.route_prefix,
+    getPricingModelCandidates(responseUsage.model, row.request_model),
     overrides,
   );
-  const cost = calculateCostWithPricing(responseUsage, resolved?.pricing, upstreamType);
+  const cost = calculateCostWithPricing(responseUsage, resolved?.pricing, upstreamType, normalizeNullableNumber(row.response_status));
 
   return {
     ...responseUsage,
@@ -1369,6 +1357,9 @@ function withCalculatedUsage(
     cost_breakdown: cost,
     cost_pricing: resolved?.pricing,
     cost_pricing_model: resolved?.model,
+    cost_pricing_source: resolved?.source,
+    cost_pricing_rate: resolved?.rate,
+    cost_pricing_version: resolved?.version,
   };
 }
 
@@ -1415,7 +1406,7 @@ function mapListRow(
   overrides?: Map<string, ModelMetadataOverride>,
 ): ConsoleRequestListItem {
   const upstreamType = row.upstream_type === 'openai' ? 'openai' : 'anthropic';
-  const responseUsage = withCalculatedUsage(row.request_model, toUsage(row), upstreamType, row.route_prefix, overrides, row.cost_pricing_json);
+  const responseUsage = withCalculatedUsage(row, upstreamType, overrides);
   const sourceRequestType = ((row as any).source_request_type ?? 'unknown') as DetectedRequestKind;
 
   return {
@@ -1457,7 +1448,7 @@ async function mapRow(row: ConsoleRequestRow): Promise<StoredConsoleRequest> {
     listModelMetadataOverrides(),
     ensurePricingLoadedSafely({ request_id: requestId }),
   ]);
-  const responseUsage = withCalculatedUsage(row.request_model, toUsage(row), upstreamType, row.route_prefix, overrides, row.cost_pricing_json);
+  const responseUsage = withCalculatedUsage(row, upstreamType, overrides);
 
   return {
     request_id: requestId,
@@ -1526,45 +1517,69 @@ function normalizeOffset(offset: number): number {
   return Math.max(0, Math.trunc(offset));
 }
 
-// Resolve the pricing that applies to a request at response time. The returned snapshot
-// is both charged to the key quota and persisted on the row (cost_pricing_json) so later
-// price edits never rewrite this request's recorded cost.
 async function resolveRequestPricing(
   requestId: string,
-  responseUsage: ResponseUsageForConsole,
-): Promise<{ pricing: ModelPricing | null; upstreamType: UpstreamTypeForConsole } | null> {
+  responseModel: string,
+): Promise<{ snapshot: RequestPricingSnapshot | ModelPricing; upstreamType: UpstreamTypeForConsole } | null> {
   const [request] = await db.select({
     routePrefix: consoleRequests.routePrefix,
     upstreamType: consoleRequests.upstreamType,
     requestModel: consoleRequests.requestModel,
+    originalSummaryJson: consoleRequests.originalSummaryJson,
+    forwardedSummaryJson: consoleRequests.forwardedSummaryJson,
     responseModel: consoleRequests.responseModel,
+    responseStatus: consoleRequests.responseStatus,
+    costPricingJson: consoleRequests.costPricingJson,
   }).from(consoleRequests)
     .where(eq(consoleRequests.requestId, requestId))
     .limit(1);
 
   if (!request) return null;
 
-  await ensurePricingLoadedSafely({ request_id: requestId });
+  const upstreamType = request.upstreamType === 'openai' ? 'openai' : 'anthropic';
+  const existing = readPricingSnapshot(request.costPricingJson);
+  if (existing) return { snapshot: existing, upstreamType };
 
-  const models = getPricingModelCandidates(responseUsage.model, request.responseModel, request.requestModel);
-  const overrides = await listModelMetadataOverrides();
+  const [overrides] = await Promise.all([
+    listModelMetadataOverrides(),
+    ensurePricingLoadedSafely({ request_id: requestId }),
+  ]);
+  if (request.responseStatus != null) {
+    // A late duplicate write must not upgrade a completed legacy row to a new quote.
+    const models = getPricingModelCandidates(responseModel, request.responseModel, request.requestModel);
+    const legacy = getEffectivePricing(request.routePrefix, models, overrides);
+    return { snapshot: { cost: legacy, quota: legacy }, upstreamType };
+  }
+
+  const model = getForwardedModel(request.requestModel, request.forwardedSummaryJson);
+  const hasForwardedModel = !!model && model !== 'unknown';
+  const manual = hasForwardedModel ? overrides.get(getModelOverrideKey(request.routePrefix, model)) : undefined;
+  if (manual?.pricing) {
+    const price = { pricing: manual.pricing, model, source: 'manual', rate: 1, version: manual.updatedAt };
+    return { snapshot: { cost: price, quota: price }, upstreamType };
+  }
+
+  const quote = hasForwardedModel ? getChannelQuote(request.routePrefix, model) : undefined;
+  const originalModel = parseJson<PayloadSummaryForConsole>(request.originalSummaryJson)?.model?.trim();
+  // Preserve the catalog fallback when there is no forwarded model or when the
+  // original and forwarded model match, so a rewritten alias cannot take its place.
+  const canUseResponseCatalog = !hasForwardedModel || originalModel === model;
+  const catalogModels = getPricingModelCandidates(hasForwardedModel ? model : null, canUseResponseCatalog ? responseModel : null);
+  const catalog = getEffectivePricing(request.routePrefix, catalogModels);
+  const fallback = catalog && { ...catalog, source: 'catalog', rate: 1 };
+  const channelPrice = quote ? { pricing: quote.pricing, model, source: quote.source, rate: quote.rate, version: quote.version } : null;
   return {
-    pricing: getEffectivePricing(request.routePrefix, models, overrides)?.pricing ?? null,
-    upstreamType: request.upstreamType === 'openai' ? 'openai' : 'anthropic',
+    snapshot: {
+      cost: quote?.useForCost === true ? channelPrice : fallback,
+      quota: quote?.useForQuota === true ? channelPrice : fallback,
+    },
+    upstreamType,
   };
 }
 
-async function syncApiKeyQuotaCharge(
-  requestId: string,
-  responseUsage: ResponseUsageForConsole,
-  pricing: ModelPricing | null,
-  upstreamType: UpstreamTypeForConsole,
-): Promise<void> {
-  const cost = calculateCostWithPricing(responseUsage, pricing, upstreamType);
-  const chargedMicrousd = usdCostToChargeMicrousd(cost.total_cost);
-
+async function syncApiKeyQuotaCharge(requestId: string, chargedMicrousd: number): Promise<void> {
   if (getDbDriver() === 'sqlite') {
-    await syncApiKeyQuotaChargeSqlite(requestId, chargedMicrousd);
+    syncApiKeyQuotaChargeSqlite(requestId, chargedMicrousd);
     return;
   }
 
@@ -1592,32 +1607,28 @@ async function syncApiKeyQuotaCharge(
   `);
 }
 
-// SQLite lacks `UPDATE ... FROM ... RETURNING` in a CTE, `FOR UPDATE` row locks
-// and `GREATEST`. bun:sqlite serializes writes, and each statement below is
-// individually atomic — the key increment is a single read-modify-write SQL
-// statement, so concurrent charges against the same key still compose without
-// lost updates. `delta` is derived from the request's own persisted charge, so
-// re-running for the same request is idempotent.
-async function syncApiKeyQuotaChargeSqlite(requestId: string, chargedMicrousd: number): Promise<void> {
-  const rows = await db
-    .select({ apiKeyId: consoleRequests.apiKeyId, quotaCharged: consoleRequests.quotaChargedMicrousd })
-    .from(consoleRequests)
-    .where(eq(consoleRequests.requestId, requestId));
-  const row = rows[0];
-  if (!row) return;
+// Keep the previous charge, its replacement, and the key delta in one synchronous
+// transaction; overlapping writes for the same request must not both debit the old delta.
+function syncApiKeyQuotaChargeSqlite(requestId: string, chargedMicrousd: number): void {
+  const sqlite = db as unknown as BunSQLiteDatabase;
+  sqlite.transaction((tx) => {
+    const row = tx
+      .select({ apiKeyId: sqliteRequests.apiKeyId, quotaCharged: sqliteRequests.quotaChargedMicrousd })
+      .from(sqliteRequests)
+      .where(eq(sqliteRequests.requestId, requestId)).get();
+    if (!row || row.quotaCharged === chargedMicrousd) return;
 
-  await db
-    .update(consoleRequests)
-    .set({ quotaChargedMicrousd: chargedMicrousd })
-    .where(eq(consoleRequests.requestId, requestId));
+    tx.update(sqliteRequests)
+      .set({ quotaChargedMicrousd: chargedMicrousd })
+      .where(eq(sqliteRequests.requestId, requestId)).run();
 
-  const delta = chargedMicrousd - row.quotaCharged;
-  if (row.apiKeyId && delta !== 0) {
-    await db
-      .update(consoleApiKeys)
-      .set({ costUsedMicrousd: sql`MAX(0, ${consoleApiKeys.costUsedMicrousd} + ${delta})` })
-      .where(eq(consoleApiKeys.id, row.apiKeyId));
-  }
+    if (row.apiKeyId) {
+      const delta = chargedMicrousd - row.quotaCharged;
+      tx.update(sqliteApiKeys)
+        .set({ costUsedMicrousd: sql`MAX(0, ${sqliteApiKeys.costUsedMicrousd} + ${delta})` })
+        .where(eq(sqliteApiKeys.id, row.apiKeyId)).run();
+    }
+  }, { behavior: 'immediate' });
 }
 
 export async function saveConsoleRequest(record: ConsoleRequestSnapshotInput): Promise<void> {
@@ -1715,14 +1726,13 @@ export async function saveConsoleResponse(record: ConsoleResponseSnapshotInput):
     const totalStart = nowPerfMs();
     const timing = record.response_timing ?? {};
 
-    // Snapshot the pricing effective right now so the recorded cost is frozen against
-    // later price edits (logs + usage read this column back via resolveRowPricing).
-    const pricingResult = await resolveRequestPricing(record.request_id, record.response_usage);
+    const pricingResult = await resolveRequestPricing(record.request_id, record.response_usage.model);
+    if (!pricingResult) return;
 
     const txStart = nowPerfMs();
-    await db.update(consoleRequests)
+    const [saved] = await db.update(consoleRequests)
       .set({
-        costPricingJson: serializeJson(pricingResult?.pricing ?? null),
+        costPricingJson: sql`coalesce(${consoleRequests.costPricingJson}, ${serializeJson(pricingResult.snapshot)})`,
         responseStatus: record.response_status,
         responseStatusText: record.response_status_text,
         responseHeadersJson: serializeJson(record.response_headers ?? null),
@@ -1747,13 +1757,15 @@ export async function saveConsoleResponse(record: ConsoleResponseSnapshotInput):
         ephemeral1hInputTokens: record.response_usage.ephemeral_1h_input_tokens,
         tokenUsageEstimated: record.response_usage.estimated ? 1 : 0,
       })
-      .where(eq(consoleRequests.requestId, record.request_id));
-    await syncApiKeyQuotaCharge(
-      record.request_id,
-      record.response_usage,
-      pricingResult?.pricing ?? null,
-      pricingResult?.upstreamType ?? 'anthropic',
-    );
+      .where(eq(consoleRequests.requestId, record.request_id))
+      .returning({ costPricingJson: consoleRequests.costPricingJson });
+    if (!saved) return;
+
+    // Charge the same frozen snapshot even if another response write won the race.
+    const snapshot = readPricingSnapshot(saved.costPricingJson);
+    const quotaPricing = snapshot && 'quota' in snapshot ? snapshot.quota?.pricing : snapshot;
+    const cost = calculateCostWithPricing(record.response_usage, quotaPricing, pricingResult.upstreamType, record.response_status);
+    await syncApiKeyQuotaCharge(record.request_id, usdCostToChargeMicrousd(cost.total_cost));
     const dbTxMs = elapsedPerfMs(txStart);
     const totalMs = elapsedPerfMs(totalStart);
 

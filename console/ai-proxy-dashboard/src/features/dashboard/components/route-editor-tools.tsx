@@ -8,7 +8,8 @@ import { Textarea } from "@/components/ui/textarea"
 import type { ConsoleStatsBucket, ModelAlias, ProviderInfo } from "../types"
 import { attachMenu, findProvider, issues, merge, type Target } from "./route-helper"
 import { parseTargetText, repeatedTargets } from "./route-draft"
-import { RouteInfo } from "./route-info"
+import { InfoHint, RouteInfo } from "./route-info"
+import type { ChannelPrice, PriceRow } from "./price-client"
 
 function useEnglish() { return useTranslation().i18n.language.startsWith("en") }
 
@@ -90,6 +91,42 @@ export function RowActions({ index, count, move, copy, remove }: {
       </DropdownMenuContent>
     </DropdownMenu>
   </>
+}
+
+export function PriceHelp() {
+  const en = useEnglish()
+  return <InfoHint label={en ? 'Effective prices' : '实际价格'} description={en
+    ? 'Final USD prices per million tokens or per request. The channel rate replaces the group rate, not a second multiplier. Manual prices are final. Unknown prices and missing samples do not mean free or unavailable.'
+    : '显示每百万 token 或每次请求的最终美元价格。渠道倍率覆盖分组倍率，不重复相乘；手动价就是最终价。未知价格不代表免费，无样本不代表不可用。'} />
+}
+
+function usd(price: number) { return `$${Number(price.toPrecision(8))}` }
+
+export function TargetPrice({ row, channel }: { row?: PriceRow; channel?: ChannelPrice }) {
+  const en = useEnglish()
+  const price = row?.price
+  const rate = row?.rate ?? channel?.rate
+  const source = row && ({ manual: en ? 'Manual' : '手动', synced: en ? 'Synced' : '同步', catalog: en ? 'Catalog' : '目录', unknown: '' })[row.source]
+  return <span className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-xs leading-relaxed break-words text-muted-foreground tabular-nums">
+    <span className="font-medium text-foreground">{en ? 'Rate' : '实际倍率'} {rate == null ? '—' : `×${rate}`}</span>
+    {price ? <>
+      {price.perRequest == null || price.input > 0 || price.output > 0 ? <span>{en ? 'In' : '输入'} {usd(price.input)} · {en ? 'Out' : '输出'} {usd(price.output)} / 1M</span> : null}
+      {price.perRequest != null && <span>{usd(price.perRequest)} / {en ? 'request' : '次'}</span>}
+      {source && <span>{source}</span>}
+    </> : <span>{en ? 'Price unknown' : '价格未知'}</span>}
+    {(row?.stale ?? channel?.stale) && <span className="text-lrs-warn">{en ? 'Stale price' : '价格已过期'}</span>}
+    {(row?.renewal ?? channel?.renewal) && <span className="font-medium text-destructive">{en ? 'Renewal needed' : '待续费'}</span>}
+    {row?.enabled === false && <span className="text-destructive">{en ? 'Disabled' : '已停用'}</span>}
+  </span>
+}
+
+export function ModelAvailability({ row }: { row: PriceRow }) {
+  const en = useEnglish()
+  return <span className="flex flex-wrap gap-x-2 text-xs leading-relaxed text-muted-foreground tabular-nums">
+    <span>{en ? 'Model' : '模型'} · {row.total ? `${(100 * row.success / row.total).toFixed(1)}% (${row.success}/${row.total})` : en ? 'No samples' : '暂无样本'}</span>
+    {row.avgMs != null && <span>{en ? 'Avg' : '平均'} {Math.round(row.avgMs)} ms</span>}
+    {row.p95Ms != null && <span>P95 {Math.round(row.p95Ms)} ms</span>}
+  </span>
 }
 
 export function ChannelStats({ provider, stats }: { provider: ProviderInfo; stats?: ConsoleStatsBucket }) {

@@ -7,6 +7,7 @@ import { clearGatewayFailoverPolicyCache, loadFailoverPolicyForTest } from '../s
 import { clearGatewayTimeoutSettingsCache, forceTimeoutSettingsForTest } from '../src/gateway-timeouts';
 import * as resilience from '../src/relay-resilience';
 import { getReliability } from '../src/reliability';
+import { clearRenewal, needsRenewal } from '../src/renewal';
 
 const gatewayKey = 'test-relay-chain-admin-key';
 const model = 'chain-model';
@@ -234,7 +235,89 @@ describe('smart policy action selection', () => {
   });
 });
 
+const quotaResponse = () => Response.json({ error: { code: 'insufficient_quota' } }, { status: 402 });
+
+describe('upstream balance', () => {
+  it('requires two confirmations in 30 minutes, keeps state across a rename and clears on success or manually', async () => {
+    const old = 'balance-old';
+    const renamed = 'balance-renamed';
+    const providerUuid = crypto.randomUUID();
+    const configure = (channel: string) => loadProviderConfigsForTest({ [channel]: { ...provider(channel, 1), providerUuid } });
+    configure(old);
+    loadFailoverPolicyForTest({ enabled: false, smartFailover: false });
+    replies.push(quotaResponse, () => httpError(429, 'Rate limited'), quotaResponse, ok,
+      quotaResponse, quotaResponse, quotaResponse, quotaResponse);
+
+    const first = await request();
+    expect(first.status).toBe(402);
+    expect(await first.json()).toEqual({ error: { code: 'insufficient_quota' } });
+    const limited = await request();
+    expect(limited.status).toBe(429);
+    await limited.text();
+    expect(needsRenewal(old)).toBe(false);
+
+    configure(renamed);
+    await (await request()).text();
+    expect(needsRenewal(renamed)).toBe(true);
+    expect(await (await request()).json()).toMatchObject({ model });
+    expect(needsRenewal(renamed)).toBe(false);
+
+    await (await request()).text();
+    expect(needsRenewal(renamed)).toBe(false);
+    await (await request()).text();
+    expect(needsRenewal(renamed)).toBe(true);
+    clearRenewal(renamed);
+    expect(needsRenewal(renamed)).toBe(false);
+
+    await (await request()).text();
+    expect(needsRenewal(renamed)).toBe(false);
+    await (await request()).text();
+    expect(needsRenewal(renamed)).toBe(true);
+    const now = spyOn(Date, 'now').mockReturnValue(Date.now() + 30 * 60 * 1000 + 1);
+    try {
+      expect(needsRenewal(renamed)).toBe(false);
+    } finally {
+      now.mockRestore();
+    }
+  });
+
+  it('observes legacy quota errors without changing the status-based fallback', async () => {
+    const first = 'balance-legacy';
+    const backup = 'balance-backup';
+    useProviders(first, backup);
+    loadFailoverPolicyForTest({ smartFailover: false, retryAttempts: 0, maxFallbackAttempts: 1 });
+    const limited = () => Response.json({ error: { code: 'insufficient_quota' } }, { status: 429 });
+    replies.push(limited, ok, limited, ok);
+    for (const needed of [false, true]) {
+      const response = await request();
+      expect(response.status).toBe(200);
+      await response.text();
+      expect(needsRenewal(first)).toBe(needed);
+    }
+    expect(needsRenewal(backup)).toBe(false);
+    expect(calledChannels()).toEqual([first, backup, first, backup]);
+  });
+});
+
 describe('account-pool retry', () => {
+  it('does not count a recovered account swap or count repeated quota attempts twice', async () => {
+    const channel = 'balance-pool';
+    loadProviderConfigsForTest({ [channel]: { ...provider(channel, 1), accountPoolRetry: true } });
+    loadFailoverPolicyForTest({ smartFailover: false, retryAttempts: 0, maxFallbackAttempts: 0 });
+    replies.push(quotaResponse, ok, quotaResponse, quotaResponse, quotaResponse);
+    const recovered = await request();
+    expect(recovered.status).toBe(200);
+    await recovered.text();
+    const failed = await request();
+    expect(failed.status).toBe(402);
+    await failed.text();
+    expect(calledChannels()).toEqual([channel, channel, channel, channel]);
+    expect(needsRenewal(channel)).toBe(false);
+
+    loadFailoverPolicyForTest({ enabled: false });
+    await (await request()).text();
+    expect(needsRenewal(channel)).toBe(true);
+  });
   it.each([true, false])('retries a 429 once before cooling and switching (smart=%s)', async (smartFailover) => {
     const primary = `pool-rate-${smartFailover}`;
     const backup = `${primary}-backup`;
@@ -317,7 +400,9 @@ describe('account-pool retry', () => {
     const channel = `pool-delay-${canceled}`;
     loadProviderConfigsForTest({ [channel]: { ...provider(channel, 1), accountPoolRetry: true } });
     loadFailoverPolicyForTest({ smartFailover: false, retryAttempts: 0, totalTimeoutMs: 500 });
-    replies.push(() => httpError(429, 'Limited', { 'Retry-After': '2' }));
+    replies.push(() => canceled
+      ? Response.json({ error: { code: 'insufficient_quota' } }, { status: 429, headers: { 'Retry-After': '2' } })
+      : httpError(429, 'Limited', { 'Retry-After': '2' }));
 
     const controller = new AbortController();
     const waitForDelay = resilience.waitForDelay;
@@ -332,6 +417,12 @@ describe('account-pool retry', () => {
       await response.text();
       expect(waiting).toHaveBeenCalledWith(2_000, expect.any(AbortSignal));
       expect(calledChannels()).toEqual([channel]);
+      if (canceled) {
+        loadFailoverPolicyForTest({ enabled: false });
+        replies.push(quotaResponse);
+        await (await request()).text();
+        expect(needsRenewal(channel)).toBe(false);
+      }
     } finally {
       waiting.mockRestore();
     }

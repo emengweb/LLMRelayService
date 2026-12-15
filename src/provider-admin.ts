@@ -7,8 +7,9 @@
  */
 import { ensureProviderConfigsLoaded, getChannelModels, getProviderConfig, type ModelInfo } from './config';
 import { ensureModelCatalogLoaded, lookupModelContext } from './model-catalog';
+import { getChannelQuote } from './channel-prices';
 import { ensurePricingLoaded, getModelPricing } from './pricing';
-import { getModelOverrideKey, listModelMetadataOverrides, upsertModelMetadataOverride } from './model-metadata-overrides';
+import { getModelOverrideKey, listModelMetadataOverrides, upsertModelMetadataOverride, type ModelMetadataOverride } from './model-metadata-overrides';
 import { fetchUpstreamModelIds } from './upstream-models';
 
 export type AdminStatus = 200 | 400 | 404 | 502;
@@ -27,18 +28,16 @@ export interface UpstreamModelsPreviewInput {
 
 const PROVIDER_TEST_TIMEOUT_MS = 30000;
 
-function enrichModel(
-  model: ModelInfo,
-  overrides: Map<string, { context?: number; pricing?: unknown; updatedAt: number }>,
-) {
-  const override = overrides.get(getModelOverrideKey(model.channelName, model.id));
-  const pricing = override?.pricing ?? getModelPricing(model.id);
+function enrichModel(model: ModelInfo, override?: ModelMetadataOverride | null) {
+  const quote = override?.pricing ? undefined : getChannelQuote(model.channelName, model.id);
+  const pricing = override?.pricing ?? quote?.pricing ?? getModelPricing(model.id);
+  const pricingSource = override?.pricing ? 'manual' : quote?.source ?? 'catalog';
   const context = override?.context ?? model.context ?? lookupModelContext(model.id);
 
   return {
     ...model,
     context,
-    ...(pricing ? { pricing } : {}),
+    ...(pricing ? { pricing, pricingSource } : {}),
     ...(override
       ? {
           override: {
@@ -59,9 +58,10 @@ export async function listChannelModelsWithMetadata(): Promise<{ openai: unknown
   const rawModels = getChannelModels();
   const overrides = await listModelMetadataOverrides();
 
+  const models = rawModels.map((model) => enrichModel(model, overrides.get(getModelOverrideKey(model.channelName, model.id))));
   return {
-    openai: rawModels.filter((m) => m.type === 'openai').map((m) => enrichModel(m, overrides)),
-    anthropic: rawModels.filter((m) => m.type === 'anthropic').map((m) => enrichModel(m, overrides)),
+    openai: models.filter((m) => m.type === 'openai'),
+    anthropic: models.filter((m) => m.type === 'anthropic'),
   };
 }
 
@@ -81,26 +81,7 @@ export async function setChannelModelMetadata(
   try {
     const override = await upsertModelMetadataOverride(channelName, modelId, payload as any);
     await Promise.all([ensureModelCatalogLoaded(), ensurePricingLoaded()]);
-    const pricing = override?.pricing ?? getModelPricing(model.id);
-    const context = override?.context ?? model.context ?? lookupModelContext(model.id);
-
-    return {
-      status: 200,
-      body: {
-        ...model,
-        context,
-        ...(pricing ? { pricing } : {}),
-        ...(override
-          ? {
-              override: {
-                ...(override.context != null ? { context: override.context } : {}),
-                ...(override.pricing ? { pricing: override.pricing } : {}),
-                updatedAt: override.updatedAt,
-              },
-            }
-          : {}),
-      },
-    };
+    return { status: 200, body: enrichModel(model, override) };
   } catch (error) {
     return { status: 400, body: { error: error instanceof Error ? error.message : String(error) } };
   }

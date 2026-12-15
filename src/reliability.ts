@@ -18,6 +18,8 @@ type Sample = {
   reason?: string;
 };
 
+type RouteHealth = { total: number; success: number; avgMs: number | null; p95Ms: number | null };
+
 export class AttemptWindow {
   private samples: Sample[] = [];
   private next = 0;
@@ -36,17 +38,41 @@ export class AttemptWindow {
     this.next = (this.next + 1) % this.capacity;
   }
 
-  read(since: number, asOf: number, filters: Filters = {}) {
+  private snapshot(since: number, asOf: number) {
     const truncated = this.overwrittenAt >= since;
     const oldest = this.samples[this.next]?.at ?? this.started;
     const start = Math.min(asOf, Math.max(since, this.started, truncated ? oldest : 0));
     const samples = this.samples.filter(s => s.at >= start && s.at <= asOf);
-    return { since: start, truncated, ...analyze(samples, start, asOf, filters) };
+    return { since: start, truncated, samples };
+  }
 
+  read(since: number, asOf: number, filters: Filters = {}) {
+    const snapshot = this.snapshot(since, asOf);
+    return { since: snapshot.since, truncated: snapshot.truncated, ...analyze(snapshot.samples, snapshot.since, asOf, filters) };
+  }
+
+  health(since: number, asOf: number): Map<string, RouteHealth> {
+    const groups = new Map<string, Bucket>();
+    for (const sample of this.snapshot(since, asOf).samples) {
+      if (sample.status === 499) continue;
+      const key = JSON.stringify([sample.channel, sample.model]);
+      const group = groups.get(key) ?? bucket();
+      groups.set(key, group);
+      add(group, sample);
+    }
+    return new Map(Array.from(groups, ([key, group]) => {
+      const { total, success, avgMs, p95Ms } = result('', null, group);
+      return [key, { total, success, avgMs, p95Ms }];
+    }));
   }
 }
 
 export const upstreamAttempts = new AttemptWindow();
+
+export function routeHealth(windowMs: number): Map<string, RouteHealth> {
+  const asOf = Date.now();
+  return windowMs > 0 ? upstreamAttempts.health(asOf - windowMs, asOf) : new Map();
+}
 
 function bucket() {
   return { total: 0, lastAt: 0, errors: 0, durations: [] as number[], firstTotal: 0, firstCount: 0, types: new Map<string, number>() };

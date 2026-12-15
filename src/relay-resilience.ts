@@ -9,7 +9,7 @@ const JSON_PEEK_BYTES = 16 * 1024;
 const JSON_PEEK_MS = 150;
 const MAX_PEEK_CHUNKS = 512;
 
-type Inspection = { response: Response; failure?: RelayFailure };
+type Inspection = { response: Response; failure?: RelayFailure; observedFailure?: RelayFailure };
 
 function jsonError(text: string, httpError: boolean): { error: unknown; status?: number } | undefined {
   let payload: Record<string, unknown> | undefined;
@@ -49,19 +49,22 @@ export async function inspectResponse(
 
   const httpError = response.status >= 400;
   const originalFailure: RelayFailure | undefined = httpError ? { kind: 'status', status: response.status } : undefined;
-  if (!policy.enabled || (!policy.smartFailover && !accountPoolRetry)) return { response, failure: originalFailure };
-  const retryAfterMs = parseRetryAfter(response.headers.get('retry-after'));
+  const inspectForFailover = policy.enabled && (policy.smartFailover || accountPoolRetry);
+  // Without smart/pool handling, only observe explicit HTTP errors. Keep the legacy decision and headers.
+  if (!inspectForFailover && !httpError) return { response, failure: originalFailure };
+  const mediaType = response.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase();
+  const isJson = mediaType === 'application/json' || mediaType?.endsWith('+json');
+  const isSse = inspectForFailover && response.ok && mediaType === 'text/event-stream';
+  const smart = inspectForFailover && policy.smartFailover;
+  const retryAfterMs = inspectForFailover ? parseRetryAfter(response.headers.get('retry-after')) : undefined;
   if (originalFailure && retryAfterMs !== undefined) originalFailure.retryAfterMs = retryAfterMs;
 
   const inspectError = (error: unknown, fallback: 'status' | 'stream_error' | 'invalid_response', status: number) => {
-    const failure = classifyError(policy, error, fallback, status, retryAfterMs);
-    return policy.smartFailover || isAccountPoolFailure(failure) ? failure : originalFailure;
+    const observedFailure = classifyError(policy, error, fallback, status, retryAfterMs);
+    const failure = smart || (inspectForFailover && isAccountPoolFailure(observedFailure)) ? observedFailure : originalFailure;
+    return forward(failure, observedFailure);
   };
-
-  const mediaType = response.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase();
-  const isSse = response.ok && mediaType === 'text/event-stream';
-  const isJson = mediaType === 'application/json' || mediaType?.endsWith('+json');
-  if (!response.body) return { response, failure: isSse && policy.smartFailover ? { kind: 'invalid_response' } : originalFailure };
+  if (!response.body) return { response, failure: isSse && smart ? { kind: 'invalid_response' } : originalFailure };
   if (!isSse && (!isJson || (!response.ok && !httpError) || Number(response.headers.get('content-length')) > JSON_PEEK_BYTES)) {
     return { response, failure: originalFailure };
   }
@@ -74,7 +77,7 @@ export async function inspectResponse(
     void reader.cancel(reason).catch(() => undefined);
     reader.releaseLock();
   };
-  function forward(failure?: RelayFailure): Inspection {
+  function forward(failure?: RelayFailure, observedFailure?: RelayFailure): Inspection {
     // The bounded prefix is the original bytes, not decoded/re-encoded text. The
     // pending read (if a JSON peek timed out) belongs to this same reader.
     let finished = false;
@@ -123,7 +126,7 @@ export async function inspectResponse(
         abortReading(reason);
       },
     }, { highWaterMark: 0 });
-    return { response: new Response(body, response), failure };
+    return { response: new Response(body, response), failure, observedFailure };
   }
 
   const sse = isSse ? new SsePrefix() : undefined;
@@ -148,12 +151,12 @@ export async function inspectResponse(
       signal.throwIfAborted();
       pending = undefined;
       if (next.done) {
-        if (sse) return forward(policy.smartFailover ? { kind: 'invalid_response' } : undefined);
+        if (sse) return forward(smart ? { kind: 'invalid_response' } : undefined);
         const observed = jsonError(json + jsonDecoder!.decode(), httpError);
-        return forward(observed ? inspectError(
+        return observed ? inspectError(
           observed.error, httpError ? 'status' : 'invalid_response',
           httpError ? response.status : observed.status ?? response.status,
-        ) : originalFailure);
+        ) : forward(originalFailure);
       }
       const bytes = next.value;
       prefix.push(bytes);
@@ -162,7 +165,7 @@ export async function inspectResponse(
       if (sse) {
         const observation = sse.push(sample);
         if (observation === 'pass') return forward();
-        if (observation) return forward(inspectError(observation.error, 'stream_error', observation.status ?? response.status));
+        if (observation) return inspectError(observation.error, 'stream_error', observation.status ?? response.status);
       } else {
         json += jsonDecoder!.decode(sample, { stream: true });
         // Key order cannot identify an error. Read until EOF or the byte/time cap.
@@ -175,7 +178,7 @@ export async function inspectResponse(
       abortReading(signal.reason);
       throw signal.reason;
     }
-    if (!sse || !policy.smartFailover) return forward(originalFailure);
+    if (!sse || !smart) return forward(originalFailure);
     abortReading(error);
     if (error === deadline) return transportFailure('first_progress_timeout', 504, 'No upstream progress before the deadline');
     if (asRecord(error)?.name === 'TimeoutError') return transportFailure('timeout', 504, 'Upstream body timed out');

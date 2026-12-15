@@ -21,6 +21,7 @@ export type ConsoleResponseTiming = {
 }
 
 export type ConsoleModelPricing = {
+  perRequest?: number
   input: number
   output: number
   cache_read?: number
@@ -77,6 +78,9 @@ export type ConsoleResponseUsage = {
   cost_pricing?: ConsoleModelPricing
   /** 实际取价用的模型 ID，响应模型没有价格时会回退到请求模型。 */
   cost_pricing_model?: string
+  cost_pricing_source?: string
+  cost_pricing_rate?: number
+  cost_pricing_version?: number
   estimated?: boolean
 }
 

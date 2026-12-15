@@ -12,6 +12,8 @@ export interface ModelPricing {
   output: number;
   cache_read?: number;
   cache_write?: number;
+  /** Fixed USD per successful request, instead of token-based pricing. */
+  perRequest?: number;
 }
 
 export interface ModelReasoningInfo {

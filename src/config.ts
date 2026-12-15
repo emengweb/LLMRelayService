@@ -1,3 +1,4 @@
+import { snapshotTargets } from './dynamic-snapshot';
 import { createConsoleProviderEntry, deleteConsoleProviderEntry, listConsoleProviderEntries, toggleConsoleProviderEntry, updateConsoleProviderEntry, updateConsoleProviderModels } from './console-provider-store';
 import { listModelAliases } from './console-model-alias-store';
 import { fetchUpstreamModelIds } from './upstream-models';
@@ -231,7 +232,7 @@ let providerConfigsLoaded = false;
 let providerConfigsPromise: Promise<void> | null = null;
 
 // Virtual route cache: public model name → one or more explicit backend targets.
-interface AliasTarget { provider: string; model: string; targets?: VirtualRouteTarget[]; visible?: boolean; returnRealModel?: boolean; }
+interface AliasTarget { id?: number; provider: string; model: string; targets?: VirtualRouteTarget[]; visible?: boolean; returnRealModel?: boolean; }
 let aliasConfigs: Record<string, AliasTarget> = {};
 let aliasConfigsLoaded = false;
 // UUID → channelName map for alias routing
@@ -258,6 +259,7 @@ async function reloadProviderConfigs(): Promise<void> {
   for (const entry of nextAliases) {
     if (entry.enabled) {
       aliasConfigs[entry.alias] = {
+        id: entry.id,
         provider: entry.provider,
         model: entry.model,
         targets: entry.targets,
@@ -818,10 +820,19 @@ export function resolveRoutesForAnyModelFallback(pathname: string, search: strin
   return routes;
 }
 
+function activeTargets(alias: AliasTarget, type: UpstreamType): VirtualRouteTarget[] {
+  const dynamic = snapshotTargets(alias.id, type, row => {
+    const config = getConfigs()[uuidToChannelName[row.uuid] ?? row.uuid];
+    return !!config && config.enabled !== false && config.type === type && config.routingVisibility !== 'explicit_only'
+      && !!config.models?.some(model => model.model === row.model);
+  });
+  return dynamic.length ? dynamic : alias.targets ?? [alias];
+}
+
 function resolveAliasFallbackRoutes(pathname: string, search: string, alias: string, expectedType: UpstreamType): RouteResult[] {
   const aliasTarget = aliasConfigs[alias];
   if (!aliasTarget) return [];
-  return dedupeRouteResults((aliasTarget.targets ?? [aliasTarget])
+  return dedupeRouteResults(activeTargets(aliasTarget, expectedType)
     .map((target): RouteResult | null => {
       const route = resolveExplicitTargetRoute(pathname, search, target, expectedType);
       return route ? { ...route, virtualModel: alias, returnRealModel: aliasTarget.returnRealModel === true } : null;
@@ -878,7 +889,7 @@ export function resolveRoutesByModel(pathname: string, search: string, model: st
   const aliasTarget = aliasConfigs[model];
   if (aliasTarget) {
     // provider 字段可能是 uuid 或 channelName（兼容旧数据）
-    return dedupeRouteResults((aliasTarget.targets ?? [aliasTarget])
+    return dedupeRouteResults(activeTargets(aliasTarget, expectedType)
       .map((target): RouteResult | null => {
         const route = resolveExplicitTargetRoute(pathname, search, target, expectedType);
         return route ? { ...route, virtualModel: model, returnRealModel: aliasTarget.returnRealModel === true } : null;
