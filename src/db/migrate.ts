@@ -139,10 +139,11 @@ export async function runMigrations(databaseUrl = getDatabaseUrl(), force = fals
       return { state: 'skipped', reason: 'External PostgreSQL test database (pre-migrated)' };
     }
 
-    if (getDbDriver() === 'sqlite') {
-      return runSqliteMigrations(databaseUrl);
-    }
-    return runPostgresMigrations(databaseUrl);
+    const result = getDbDriver() === 'sqlite'
+      ? await runSqliteMigrations(databaseUrl)
+      : await runPostgresMigrations(databaseUrl);
+    if (result.state === 'success' && !isTestDatabase(databaseUrl)) ensureDialectMarker(true);
+    return result;
   })();
 
   migrationPromises.set(databaseUrl, migrationPromise);

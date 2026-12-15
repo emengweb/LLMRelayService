@@ -11,13 +11,6 @@ const MAX_PEEK_CHUNKS = 512;
 
 type Inspection = { response: Response; failure?: RelayFailure };
 
-function mayBeErrorJson(text: string): boolean {
-  // JSON key order is not significant. Only short-circuit on a non-object
-  // or a known output field; all other objects are bounded by time and bytes.
-  const trimmed = text.trimStart();
-  return !trimmed || (trimmed.startsWith('{') && !/^\{\s*"(?:choices|content|output|data|completion)"\s*:/.test(trimmed));
-}
-
 function jsonError(text: string, httpError: boolean): { error: unknown; status?: number } | undefined {
   let payload: Record<string, unknown> | undefined;
   try {
@@ -26,7 +19,11 @@ function jsonError(text: string, httpError: boolean): { error: unknown; status?:
     return undefined;
   }
   if (!payload) return undefined;
-  if (!httpError && ['choices', 'content', 'output', 'data', 'completion'].some((key) => key in payload)) {
+  // Some providers put data:null before error. Only protect actual output.
+  if (!httpError && ['choices', 'content', 'output', 'data', 'completion', 'tool_calls', 'function_call'].some(key => {
+    const value = payload[key];
+    return Array.isArray(value) ? value.length > 0 : value != null && value !== '';
+  })) {
     return undefined;
   }
   const explicitError = payload.type === 'error' || payload.object === 'error';
@@ -163,7 +160,7 @@ export async function inspectResponse(response: Response, policy: GatewayFailove
         ));
       } else {
         json += jsonDecoder!.decode(sample, { stream: true });
-        if (!httpError && !mayBeErrorJson(json)) return forward();
+        // Key order cannot identify an error. Read until EOF or the byte/time cap.
       }
       if (size >= peekLimit) break;
     }

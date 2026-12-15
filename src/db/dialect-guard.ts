@@ -35,7 +35,7 @@ function writeDialectMarker(dialect: DbDriver = getDbDriver()): void {
   }
 }
 
-export function ensureDialectMarker(): void {
+export function ensureDialectMarker(recordSuccess = false): void {
   const dialect = getDbDriver();
   if (dialect === 'sqlite' && getSqliteFilePath() === ':memory:') return;
   const recorded = readMarker();
@@ -46,5 +46,5 @@ export function ensureDialectMarker(): void {
       `请将 DATABASE_URL 恢复为 ${recorded} 配置；若需新部署，请选择独立的数据目录。`,
     );
   }
-  if (!recorded) writeDialectMarker(dialect);
+  if (!recorded && recordSuccess) writeDialectMarker(dialect);
 }
