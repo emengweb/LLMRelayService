@@ -23,7 +23,12 @@ COPY --from=builder /app/node_modules ./node_modules
 COPY --from=builder /app/src ./src
 COPY --from=builder /app/drizzle ./drizzle
 COPY --from=builder /app/dist ./dist
-COPY --from=builder /app/drizzle.config.ts ./
+COPY --from=builder /app/drizzle.config.ts /app/drizzle.sqlite.config.ts ./
+
+# 默认数据目录：不设置 DATABASE_URL 时使用 SQLite（/app/data/llm-relay.sqlite），
+# 挂载 -v <volume>:/app/data 即可持久化，单容器零依赖部署
+RUN mkdir -p /app/data
+ENV DATABASE_URL=sqlite:///app/data/llm-relay.sqlite
 
 ENV PORT=3000
 EXPOSE 3000
