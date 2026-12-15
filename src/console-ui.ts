@@ -2,7 +2,7 @@ import type { Context } from 'hono';
 import type { Hono } from 'hono';
 import { deleteCookie, getCookie, setCookie } from 'hono/cookie';
 import { existsSync, statSync } from 'node:fs';
-import { extname, resolve } from 'node:path';
+import { extname, resolve, sep } from 'node:path';
 import { createProvider, deleteProvider, ensureProviderConfigsLoaded, getProviderInfo, getProviders, refreshRoutingConfigCache, resolveRoute, toggleProvider, updateProvider } from './config';
 import { getConsoleRequest, listConsoleRequests, getProviderHealthStatuses, getConsoleUsageStats, getConsoleFilterOptions, getMaxDebugRecords, type RequestSortKey, type SortDirection } from './console-store';
 import { createManagedApiKey, deleteManagedApiKey, getManagedApiKey, listManagedApiKeys, renameManagedApiKey, setApiKeyAllowedModels, setApiKeyCostQuota } from './api-keys';
@@ -18,6 +18,7 @@ import {
 } from './provider-admin';
 import { getGatewayTimeoutSettings, updateGatewayTimeoutSettings } from './gateway-timeouts';
 import { getGatewayFailoverPolicy, updateGatewayFailoverPolicy } from './gateway-failover';
+import { getReliability, validWindow } from './reliability';
 
 const CONSOLE_COOKIE_NAME = 'CONSOLE_COOKIE_NAME';
 const CONSOLE_UI_DIST_DIR = resolve(import.meta.dir, '..', 'dist', 'frontend');
@@ -110,7 +111,7 @@ function resolveStaticFilePath(requestPath: string): string | null {
   const decodedPath = decodeURIComponent(candidatePath);
   const relativePath = decodedPath.replace(/^\/+/, '');
   const resolvedPath = resolve(CONSOLE_UI_DIST_DIR, relativePath);
-  const staticRootPrefix = `${CONSOLE_UI_DIST_DIR}/`;
+  const staticRootPrefix = `${CONSOLE_UI_DIST_DIR}${sep}`;
 
   if (resolvedPath !== CONSOLE_UI_DIST_DIR && !resolvedPath.startsWith(staticRootPrefix)) {
     return null;
@@ -434,6 +435,29 @@ export function registerConsoleRoutes(app: Hono<any>): void {
       filters.sort_order,
     );
     return c.json({ ok: true, ...result });
+  });
+
+  app.get('/__console/api/reliability', async (c) => {
+    if (!isPasswordConfigured()) return c.json({ error: '未配置管理凭证' }, 503);
+    if (!isAuthenticated(c)) return c.json({ error: '未授权' }, 401);
+    const mode = c.req.query('mode') ?? 'history';
+    const range = c.req.query('range') ?? '24h';
+    const { channel, model, error, outcome, from, to } = c.req.query();
+    const filters = { channel, model, error, outcome };
+    if ((mode !== 'history' && mode !== 'attempts') || (outcome && !['success', 'error'].includes(outcome))) {
+      return c.json({ error: 'Invalid reliability source or outcome' }, 400);
+    }
+    if (range === 'custom') {
+      const start = Number(from), end = Number(to);
+      if (!from || !to || !Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || start > end || start > Date.now()) {
+        return c.json({ error: 'Invalid time bounds' }, 400);
+      }
+      return c.json(await getReliability(mode, range, filters, start, end));
+    }
+    if (!validWindow(mode, range) && !(mode === 'history' && range === 'all')) {
+      return c.json({ error: 'Invalid reliability window' }, 400);
+    }
+    return c.json(await getReliability(mode, range, filters));
   });
 
   app.get('/__console/api/stats', async (c) => {

@@ -145,6 +145,33 @@ export type ConsoleStatsBucket = {
   last_seen_at: number
 }
 
+export type ReliabilityRow = {
+  channel: string
+  model: string | null
+  total: number
+  success: number
+  errors: number
+  avgMs: number | null
+  p95Ms: number | null
+  ttftMs: number | null
+  errorTypes: Record<string, number>
+  lastAt: number
+}
+
+export type ReliabilityPayload = {
+  mode: 'history' | 'attempts'
+  range: string
+  asOf: number
+  since: number
+  truncated: boolean
+  rows: ReliabilityRow[]
+  overall: ReliabilityRow
+  models: ReliabilityRow[]
+  options: { channels: string[]; models: string[]; errors: string[] }
+  bands: Array<{ channel: string; cells: [number, number, number][] }>
+  timeline: Array<Pick<ReliabilityRow, 'total' | 'success' | 'errors' | 'avgMs' | 'p95Ms' | 'ttftMs'> & {start: number; end: number}>
+}
+
 export type ConsoleStats = {
   routes: ConsoleStatsBucket[]
   models: ConsoleStatsBucket[]
@@ -277,6 +304,7 @@ export type ProviderInfo = {
   providerUuid: string
   autoSyncModels?: boolean
   claudeCodeCompat?: boolean
+  accountPoolRetry?: boolean
   healthStatus?: "healthy" | "degraded" | "down" | "no-data"
 }
 
@@ -300,6 +328,7 @@ export type ProviderMutationPayload = {
   extraFields?: Record<string, unknown> | null
   autoSyncModels?: boolean
   claudeCodeCompat?: boolean
+  accountPoolRetry?: boolean
   enabled?: boolean
 }
 
@@ -431,7 +460,8 @@ export type GatewayFailoverPolicy = {
   maxTotalAttempts: number
   firstProgressTimeoutMs: number
   totalTimeoutMs: number
-  errorActions: Partial<Record<string, RelayErrorAction>>
+  defaultErrorAction?: RelayErrorAction | "system"
+  errorActions: Partial<Record<string, RelayErrorAction | "system">>
   customErrorRules: RelayErrorRule[]
   enabled: boolean
   retryAttempts: number

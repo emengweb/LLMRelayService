@@ -23,7 +23,8 @@ export interface GatewayFailoverPolicy {
   maxTotalAttempts: number;
   firstProgressTimeoutMs: number;
   totalTimeoutMs: number;
-  errorActions: Partial<Record<string, RelayErrorAction>>;
+  defaultErrorAction: RelayErrorAction | 'system';
+  errorActions: Partial<Record<string, RelayErrorAction | 'system'>>;
   customErrorRules: RelayErrorRule[];
   enabled: boolean;
   retryAttempts: number;
@@ -65,6 +66,7 @@ export const CODE_DEFAULT_GATEWAY_FAILOVER_POLICY: GatewayFailoverPolicy = {
   maxTotalAttempts: 8,
   firstProgressTimeoutMs: 45_000,
   totalTimeoutMs: 120_000,
+  defaultErrorAction: 'system',
   errorActions: {},
   customErrorRules: [],
   enabled: true,
@@ -217,11 +219,15 @@ function normalizeAction(action: unknown): RelayErrorAction {
   throw new Error('Invalid failover action');
 }
 
+function normalizePolicyAction(action: unknown): GatewayFailoverPolicy['defaultErrorAction'] {
+  return action === 'system' ? action : normalizeAction(action);
+}
+
 function normalizeActions(value: unknown): GatewayFailoverPolicy['errorActions'] {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('errorActions must be an object');
   return Object.fromEntries(Object.entries(value).map(([key, action]) => {
     if (!errorCategories.has(key)) throw new Error('Unknown errorActions category');
-    return [key, normalizeAction(action)];
+    return [key, normalizePolicyAction(action)];
   }));
 }
 
@@ -254,6 +260,7 @@ export function normalizeGatewayFailoverPolicy(
     maxTotalAttempts: budget(input.maxTotalAttempts ?? defaults.maxTotalAttempts, 1, 126, 'maxTotalAttempts'),
     firstProgressTimeoutMs: budget(input.firstProgressTimeoutMs ?? defaults.firstProgressTimeoutMs, 0, 600_000, 'firstProgressTimeoutMs'),
     totalTimeoutMs: budget(input.totalTimeoutMs ?? defaults.totalTimeoutMs, 0, 900_000, 'totalTimeoutMs'),
+    defaultErrorAction: normalizePolicyAction(input.defaultErrorAction ?? defaults.defaultErrorAction),
     errorActions: normalizeActions(input.errorActions ?? defaults.errorActions),
     customErrorRules: normalizeErrorRules(input.customErrorRules ?? defaults.customErrorRules),
     enabled: readBoolean(input.enabled, defaults.enabled),
@@ -285,6 +292,7 @@ function parseStoredPolicy(valueJson: string): GatewayFailoverPolicyInput {
     maxTotalAttempts: parsed.maxTotalAttempts,
     firstProgressTimeoutMs: parsed.firstProgressTimeoutMs,
     totalTimeoutMs: parsed.totalTimeoutMs,
+    defaultErrorAction: parsed.defaultErrorAction,
     errorActions: parsed.errorActions,
     customErrorRules: parsed.customErrorRules,
     enabled: typeof parsed.enabled === 'boolean' ? parsed.enabled : undefined,

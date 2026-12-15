@@ -6,6 +6,7 @@ import { loadModelAliasesForTest, loadProviderConfigsForTest, resetProviderConfi
 import { clearGatewayFailoverPolicyCache, loadFailoverPolicyForTest } from '../src/gateway-failover';
 import { clearGatewayTimeoutSettingsCache, forceTimeoutSettingsForTest } from '../src/gateway-timeouts';
 import * as resilience from '../src/relay-resilience';
+import { getReliability } from '../src/reliability';
 
 const gatewayKey = 'test-relay-chain-admin-key';
 const model = 'chain-model';
@@ -122,6 +123,12 @@ describe('relay route chain', () => {
     expect(response.status).toBe(200);
     expect(await response.json()).toMatchObject({ model });
     expect(calledChannels()).toEqual(['long-a', 'long-b', 'long-c', 'long-d']);
+    const { rows } = await getReliability('attempts', '5m');
+    const attempts = rows.filter(r => r.channel.startsWith('long-') && r.model === model);
+    expect(attempts.map(r => [r.channel, r.success, r.errorTypes])).toEqual([
+      ['long-a', 0, { http_500: 1 }], ['long-b', 0, { http_502: 1 }],
+      ['long-c', 0, { http_503: 1 }], ['long-d', 1, {}],
+    ]);
     expect(requestWrite.mock.calls[0]?.[0].failover_chain).toEqual(['long-a', 'long-b', 'long-c']);
   });
 
@@ -210,6 +217,124 @@ describe('relay route chain', () => {
     expect(await response.json()).toEqual({ error: { message: 'Final attempt' } });
     expect(calledChannels()).toEqual(['budget-a', 'budget-a', 'budget-b', 'budget-b']);
     expect(requestWrite.mock.calls[0]?.[0]).toMatchObject({ retry_attempt: 1, failover_from: 'budget-a' });
+  });
+});
+
+describe('smart policy action selection', () => {
+  it.each(['retry', 'system'] as const)('handles quota on the wire with default %s and no account pool', async (defaultErrorAction) => {
+    const primary = `inherit-${defaultErrorAction}`;
+    const backup = `${primary}-backup`;
+    loadProviderConfigsForTest({ [primary]: provider(primary, 2), [backup]: provider(backup, 1) });
+    loadFailoverPolicyForTest({ smartFailover: true, defaultErrorAction });
+    replies.push(() => Response.json({ error: { code: 'insufficient_quota' } }, { status: 402 }));
+    const response = await request();
+    expect(response.status).toBe(200);
+    await response.text();
+    expect(calledChannels()).toEqual([primary, defaultErrorAction === 'retry' ? primary : backup]);
+  });
+});
+
+describe('account-pool retry', () => {
+  it.each([true, false])('retries a 429 once before cooling and switching (smart=%s)', async (smartFailover) => {
+    const primary = `pool-rate-${smartFailover}`;
+    const backup = `${primary}-backup`;
+    loadProviderConfigsForTest({
+      [primary]: { ...provider(primary, 2), accountPoolRetry: true },
+      [backup]: provider(backup, 1),
+    });
+    loadFailoverPolicyForTest({ smartFailover, retryAttempts: 4, maxFallbackAttempts: 1 });
+    let limitedAt = 0;
+    let retriedAt = 0;
+    replies.push(
+      () => { limitedAt = performance.now(); return httpError(429, 'Limited', { 'Retry-After': '1' }); },
+      () => { retriedAt = performance.now(); return httpError(429, 'Still limited'); },
+    );
+
+    const response = await request();
+    expect(response.status).toBe(200);
+    await response.text();
+    expect(calledChannels()).toEqual([primary, primary, backup]);
+    expect(retriedAt - limitedAt).toBeGreaterThanOrEqual(990);
+
+    const next = await request();
+    await next.text();
+    expect(calledChannels()).toEqual([primary, primary, backup, backup]);
+  });
+
+  it.each([true, false])('retries a structured upstream quota error without stacking ordinary retries (smart=%s)', async (smartFailover) => {
+    const primary = `pool-quota-${smartFailover}`;
+    const backup = `${primary}-backup`;
+    loadProviderConfigsForTest({
+      [primary]: { ...provider(primary, 2), accountPoolRetry: true },
+      [backup]: provider(backup, 1),
+    });
+    loadFailoverPolicyForTest({ smartFailover, retryAttempts: 4, maxFallbackAttempts: 1 });
+    replies.push(
+      () => Response.json({ error: { code: 'insufficient_quota' } }, { status: 402 }),
+      () => httpError(503),
+    );
+
+    const response = await request();
+    expect(response.status).toBe(200);
+    await response.text();
+    expect(calledChannels()).toEqual([primary, primary, backup]);
+  });
+
+  it('retries an early SSE quota error with the same resolved model, not a quota error after output', async () => {
+    const channel = 'pool-stream';
+    loadProviderConfigsForTest({ [channel]: { ...provider(channel, 1, 'real-model'), accountPoolRetry: true } });
+    loadModelAliasesForTest({ virtual: { provider: channel, model: 'real-model' } });
+    loadFailoverPolicyForTest({ smartFailover: false, retryAttempts: 0, maxFallbackAttempts: 0 });
+    replies.push(
+      () => new Response(lateError, { headers: sseHeaders }),
+      () => new Response(tokenEvent + lateError, { headers: sseHeaders }),
+    );
+
+    const response = await request({ model: 'virtual', stream: true });
+    expect(response.status).toBe(200);
+    expect(await response.text()).toBe(tokenEvent + lateError);
+    expect(requestLog).toEqual([
+      { channel, model: 'real-model' }, { channel, model: 'real-model' },
+    ]);
+  });
+
+  it('respects the total attempt cap when a legacy fallback is a pool route', async () => {
+    const channel = 'pool-attempt-budget';
+    loadProviderConfigsForTest({
+      primary: provider('primary', 2),
+      [channel]: { ...provider(channel, 1), accountPoolRetry: true },
+    });
+    loadFailoverPolicyForTest({ smartFailover: false, retryAttempts: 0, maxTotalAttempts: 2 });
+    replies.push(() => httpError(500), () => httpError(429));
+
+    const response = await request();
+    expect(response.status).toBe(429);
+    await response.text();
+    expect(calledChannels()).toEqual(['primary', channel]);
+  });
+
+  it.each([false, true])('stops waiting on Retry-After without sending another request (client cancels=%s)', async (canceled) => {
+    const channel = `pool-delay-${canceled}`;
+    loadProviderConfigsForTest({ [channel]: { ...provider(channel, 1), accountPoolRetry: true } });
+    loadFailoverPolicyForTest({ smartFailover: false, retryAttempts: 0, totalTimeoutMs: 500 });
+    replies.push(() => httpError(429, 'Limited', { 'Retry-After': '2' }));
+
+    const controller = new AbortController();
+    const waitForDelay = resilience.waitForDelay;
+    const waiting = spyOn(resilience, 'waitForDelay').mockImplementation((ms, signal) => {
+      const wait = waitForDelay(ms, signal);
+      if (canceled) controller.abort();
+      return wait;
+    });
+    try {
+      const response = await request({ signal: controller.signal });
+      expect(response.status).toBe(canceled ? 499 : 504);
+      await response.text();
+      expect(waiting).toHaveBeenCalledWith(2_000, expect.any(AbortSignal));
+      expect(calledChannels()).toEqual([channel]);
+    } finally {
+      waiting.mockRestore();
+    }
   });
 });
 

@@ -44,6 +44,7 @@ import {
   FieldLabel,
 } from "@/components/ui/field"
 import { Input } from "@/components/ui/input"
+import { InfoHint } from "./route-info"
 import { JsonViewer } from "@/components/ui/json-viewer"
 import { Checkbox } from "@/components/ui/checkbox"
 import { ScrollArea } from "@/components/ui/scroll-area"
@@ -209,6 +210,7 @@ type ProviderFormState = {
   clearAuth: boolean
   extraFieldsJson: string
   autoSyncModels: boolean
+  accountPoolRetry: boolean
   claudeCodeCompat: boolean
   models: ModelRowState[]
 }
@@ -265,6 +267,7 @@ function createFormState(provider?: ProviderInfo): ProviderFormState {
         : ""
     })(),
     autoSyncModels: provider?.autoSyncModels ?? false,
+    accountPoolRetry: provider?.accountPoolRetry ?? false,
     claudeCodeCompat: provider?.claudeCodeCompat ?? false,
     models: provider?.models.length
       ? provider.models.map((model) => createModelRow(model))
@@ -321,6 +324,7 @@ function buildProviderPayload(
     responsesMode: state.type === "openai" ? state.responsesMode : null,
     extraFields: parseExtraJson(state.extraFieldsJson),
     autoSyncModels: state.autoSyncModels,
+    accountPoolRetry: state.accountPoolRetry,
     // 服务端对非 anthropic 渠道会强制关掉，这里直接传状态即可。
     claudeCodeCompat: state.claudeCodeCompat,
   }
@@ -822,6 +826,7 @@ export function ProvidersPage({
         responsesMode: p.responsesMode,
         extraFields: p.extraFields,
         autoSyncModels: p.autoSyncModels,
+        accountPoolRetry: p.accountPoolRetry ?? false,
         claudeCodeCompat: p.claudeCodeCompat,
       })),
     }
@@ -835,6 +840,29 @@ export function ProvidersPage({
     setConfigError("")
     setConfigDialogOpen(true)
   }
+
+  const renderAccountPoolRetry = (id: string) => (
+    <div className="flex items-center gap-2 rounded-[10px] border border-input bg-muted/30 px-3 py-2">
+      <Checkbox
+        id={id}
+        checked={formState.accountPoolRetry}
+        disabled={submitPending}
+        onCheckedChange={(checked) =>
+          setFormState((current) => ({
+            ...current,
+            accountPoolRetry: checked === true,
+          }))
+        }
+      />
+      <label
+        htmlFor={id}
+        className="cursor-pointer text-[13px] font-medium select-none"
+      >
+        {t("providers.accountPoolRetryLabel")}
+      </label>
+      <InfoHint label={t("providers.accountPoolRetryLabel")} description={t("providers.accountPoolRetryHint")} />
+    </div>
+  )
 
   const renderEditPane = () => {
     if (!dialogOpen) {
@@ -949,6 +977,8 @@ export function ProvidersPage({
                     : t("providers.targetUrlAnthropicHint")}
               </FieldDescription>
             </Field>
+
+            {renderAccountPoolRetry("pane-account-pool-retry")}
 
             <Field>
               <FieldLabel htmlFor="pane-auth-header">{t("providers.authMethodLabel")}</FieldLabel>
@@ -1413,6 +1443,8 @@ export function ProvidersPage({
                 </FieldDescription>
               </Field>
 
+              {renderAccountPoolRetry("create-account-pool-retry")}
+
               <Field>
                 <FieldLabel htmlFor="create-auth-value">{t("providers.credentialLabel")}</FieldLabel>
                 <div className="relative">
@@ -1802,6 +1834,7 @@ export function ProvidersPage({
                         auth: p.auth ?? null,
                         // 导出里带了启用状态，导入时别把禁用渠道又打开。
                         enabled: p.enabled !== false,
+                        accountPoolRetry: p.accountPoolRetry === true,
                       }
                       await createProvider(payload)
                     }

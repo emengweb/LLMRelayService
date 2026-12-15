@@ -42,6 +42,7 @@ export interface ConfigEntry {
   providerUuid?: string;
   /** 开启后，渠道模型列表由上游 /v1/models 自动同步（保存时立即同步，之后每 24h 定时同步）。 */
   autoSyncModels?: boolean;
+  accountPoolRetry?: boolean;
   /**
    * 仅 anthropic 渠道：把 `system` 搬进第一条 user 消息，请求体里不再带 system。
    * Claude Code OAuth 代理（cliproxyapi 等）对「不像 Claude Code 的客户端」会 cloak，
@@ -59,6 +60,7 @@ export interface RouteResult {
   auth?: RouteAuthConfig;
   /** 见 ConfigEntry.claudeCodeCompat。 */
   claudeCodeCompat?: boolean;
+  accountPoolRetry?: boolean;
   /** OpenAI /v1/responses handling strategy for this provider. */
   responsesMode?: OpenAiResponsesMode;
   /** 当请求 model 是一个别名时，此字段为真实的上游模型名，需要改写请求体 */
@@ -94,6 +96,7 @@ export interface ProviderInfo {
   providerUuid: string;
   autoSyncModels: boolean;
   claudeCodeCompat: boolean;
+  accountPoolRetry: boolean;
 }
 
 export interface ProviderMutationAuthInput {
@@ -115,6 +118,7 @@ export interface ProviderMutationInput {
   autoSyncModels?: boolean | null;
   claudeCodeCompat?: boolean | null;
   enabled?: boolean | null;
+  accountPoolRetry?: boolean;
 }
 
 type RawConfigEntry = ConfigEntry & {
@@ -214,6 +218,7 @@ export function validateConfigEntries(entries: Record<string, RawConfigEntry>): 
       ...(normalizedExtraFields ? { extraFields: normalizedExtraFields } : {}),
       ...(providerUuid ? { providerUuid } : {}),
       ...(entry.autoSyncModels === true ? { autoSyncModels: true } : {}),
+      ...(entry.accountPoolRetry === true ? { accountPoolRetry: true } : {}),
       ...(type === 'anthropic' && entry.claudeCodeCompat === true ? { claudeCodeCompat: true } : {}),
     };
   }
@@ -391,6 +396,7 @@ function buildRouteResult(channelName: string, entry: ConfigEntry, path: string,
     systemPrompt: entry.systemPrompt,
     auth: entry.auth,
     ...(entry.claudeCodeCompat === true ? { claudeCodeCompat: true } : {}),
+    ...(entry.accountPoolRetry === true ? { accountPoolRetry: true } : {}),
     ...(providerType === 'openai'
       ? { responsesMode: getOpenAiResponsesMode(entry, providerType) }
       : {}),
@@ -459,6 +465,7 @@ function buildProviderInfo(
     providerUuid: entry.providerUuid ?? '',
     autoSyncModels: entry.autoSyncModels === true,
     claudeCodeCompat: entry.claudeCodeCompat === true,
+    accountPoolRetry: entry.accountPoolRetry === true,
   };
 }
 
@@ -685,6 +692,10 @@ function buildNormalizedEntry(payload: ProviderMutationInput, existingEntry?: Co
   const enabled = payload.enabled === undefined || payload.enabled === null
     ? (existingEntry?.enabled !== false)
     : payload.enabled === true;
+  if (payload.accountPoolRetry !== undefined && typeof payload.accountPoolRetry !== 'boolean') {
+    throw new Error('accountPoolRetry 必须是布尔值');
+  }
+  const accountPoolRetry = payload.accountPoolRetry ?? existingEntry?.accountPoolRetry;
 
   const normalized: ConfigEntry = {
     type,
@@ -699,6 +710,7 @@ function buildNormalizedEntry(payload: ProviderMutationInput, existingEntry?: Co
   if (responsesMode) normalized.responsesMode = responsesMode;
   if (extraFields && Object.keys(extraFields).length > 0) normalized.extraFields = extraFields;
   if (autoSyncModels) normalized.autoSyncModels = true;
+  if (accountPoolRetry === true) normalized.accountPoolRetry = true;
   if (claudeCodeCompat) normalized.claudeCodeCompat = true;
   if (!enabled) normalized.enabled = false;
 

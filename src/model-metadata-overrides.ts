@@ -1,4 +1,6 @@
-import { and, eq } from 'drizzle-orm';
+import { and, eq, sql } from 'drizzle-orm';
+import type { BunSQLiteDatabase } from 'drizzle-orm/bun-sqlite';
+import { getDbDriver } from './db/config';
 import { createDbClient } from './db/client';
 import { modelMetadataOverrides } from './db/schema';
 import type { ModelPricing } from './catalog-db';
@@ -40,7 +42,19 @@ function parsePricing(value: string | null): ModelPricing | undefined {
   }
 }
 
-function rowToOverride(row: typeof modelMetadataOverrides.$inferSelect): ModelMetadataOverride {
+// SQLite installations migrated by Bun may lack the unused reasoning_json
+// column. Only read and write fields owned by this store, on both schemas.
+const columns = {
+  channelName: modelMetadataOverrides.channelName,
+  modelId: modelMetadataOverrides.modelId,
+  contextWindow: modelMetadataOverrides.contextWindow,
+  pricingJson: modelMetadataOverrides.pricingJson,
+  createdAt: modelMetadataOverrides.createdAt,
+  updatedAt: modelMetadataOverrides.updatedAt,
+};
+type OverrideRow = Pick<typeof modelMetadataOverrides.$inferSelect, keyof typeof columns>;
+
+function rowToOverride(row: OverrideRow): ModelMetadataOverride {
   return {
     channelName: row.channelName,
     modelId: row.modelId,
@@ -105,7 +119,7 @@ export function getModelOverrideKey(channelName: string, modelId: string): strin
 
 export async function listModelMetadataOverrides(): Promise<Map<string, ModelMetadataOverride>> {
   await storeReady;
-  const rows = await db.select().from(modelMetadataOverrides);
+  const rows = await db.select(columns).from(modelMetadataOverrides);
   return new Map(rows.map((row) => {
     const override = rowToOverride(row);
     return [getModelOverrideKey(override.channelName, override.modelId), override];
@@ -119,7 +133,7 @@ export async function getModelMetadataOverride(
   await storeReady;
   const normalizedChannelName = normalizeRequiredString(channelName, 'channelName');
   const normalizedModelId = normalizeRequiredString(modelId, 'modelId');
-  const [row] = await db.select().from(modelMetadataOverrides)
+  const [row] = await db.select(columns).from(modelMetadataOverrides)
     .where(and(
       eq(modelMetadataOverrides.channelName, normalizedChannelName),
       eq(modelMetadataOverrides.modelId, normalizedModelId),
@@ -145,6 +159,20 @@ export async function upsertModelMetadataOverride(
   }
 
   const now = Date.now();
+  if (getDbDriver() === 'sqlite') {
+    // Drizzle's default INSERT enumerates every schema column, including optional ones.
+    const sqlite = db as unknown as BunSQLiteDatabase;
+    sqlite.run(sql`
+      INSERT INTO model_metadata_overrides
+        (channel_name, model_id, context_window, pricing_json, created_at, updated_at)
+      VALUES (${normalizedChannelName}, ${normalizedModelId}, ${context ?? null},
+              ${pricing ? JSON.stringify(pricing) : null}, ${now}, ${now})
+      ON CONFLICT(channel_name, model_id) DO UPDATE SET
+        context_window = excluded.context_window, pricing_json = excluded.pricing_json,
+        updated_at = excluded.updated_at
+    `);
+    return getModelMetadataOverride(normalizedChannelName, normalizedModelId);
+  }
   const [row] = await db.insert(modelMetadataOverrides)
     .values({
       channelName: normalizedChannelName,
@@ -162,7 +190,7 @@ export async function upsertModelMetadataOverride(
         updatedAt: now,
       },
     })
-    .returning();
+    .returning(columns);
 
   return row ? rowToOverride(row) : null;
 }

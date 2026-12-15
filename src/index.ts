@@ -23,6 +23,7 @@ import { applyCorsHeaders, createCorsPreflightResponse, withCorsHeaders } from '
 import { getGatewayTimeoutSettings, selectUpstreamFirstByteTimeoutMs } from './gateway-timeouts';
 import { getCustomModelFallbackModels, getGatewayFailoverPolicy } from './gateway-failover';
 import { orderFallbackRoutes } from './route-order';
+import { upstreamAttempts } from './reliability';
 import { decideFailure, inspectResponse, cooldownRemaining, withRetrySlot, noteCooldown, waitForDelay, type RelayDecision, type RelayFailure } from './relay-resilience';
 import {
   convertResponsesRequestToChatCompletions,
@@ -507,8 +508,9 @@ async function handleProxyRequest(c: any): Promise<Response> {
   const smartFailover = failoverPolicy.enabled && failoverPolicy.smartFailover;
   const retryableStreamRequest = isEventStreamRequestBody(rawPayloadForLog);
   const clientSignal: AbortSignal = c.req.raw.signal;
-  const totalTimeoutMs = smartFailover ? failoverPolicy.totalTimeoutMs : 0;
-  const maxTotalAttempts = smartFailover ? failoverPolicy.maxTotalAttempts : Infinity;
+  const { totalTimeoutMs, maxTotalAttempts } = failoverPolicy;
+  const relayStartedAt = nowPerfMs();
+  const accountPoolRetryEnabled = (route: RouteResult): boolean => failoverPolicy.enabled && route.accountPoolRetry === true;
   const failedRouteChain: string[] = [];
   let failoverReason: string | null = null;
   let sourceRequestType = 'unknown';
@@ -768,10 +770,18 @@ async function handleProxyRequest(c: any): Promise<Response> {
     };
   };
 
-  const totalTimeout = totalTimeoutMs > 0
-    ? createRelayTimeout(totalTimeoutMs, 'Total upstream timeout')
-    : undefined;
-  const relaySignal = totalTimeout ? AbortSignal.any([clientSignal, totalTimeout.signal]) : clientSignal;
+  let totalTimeout: ReturnType<typeof createRelayTimeout> | undefined;
+  let relaySignal = clientSignal;
+  let boundedRelay = false;
+  const enableRelayBudget = (): void => {
+    if (boundedRelay) return;
+    boundedRelay = true;
+    if (totalTimeoutMs > 0) {
+      totalTimeout = createRelayTimeout(Math.max(0, totalTimeoutMs - elapsedPerfMs(relayStartedAt)), 'Total upstream timeout');
+      relaySignal = AbortSignal.any([clientSignal, totalTimeout.signal]);
+    }
+  };
+  if (smartFailover || accountPoolRetryEnabled(initialRoute)) enableRelayBudget();
   const checkRelayAbort = (): void => {
     clientSignal.throwIfAborted();
     totalTimeout?.enforce();
@@ -781,6 +791,7 @@ async function handleProxyRequest(c: any): Promise<Response> {
   let totalAttempts = 0;
   let previousAttemptRoute: RouteResult | undefined;
   let retryIndexForRoute = 0;
+  let didAccountPoolRetry = false;
   let lastAttempt: ReturnType<typeof buildAttempt> | undefined;
   let pendingResponse: Response | undefined;
   let terminalReason: string | null = null;
@@ -791,13 +802,20 @@ async function handleProxyRequest(c: any): Promise<Response> {
     pendingResponse = undefined;
   };
 
+  const routeCooldown = (route: RouteResult): number => smartFailover || accountPoolRetryEnabled(route)
+    ? cooldownRemaining(routeKey(route)) : 0;
+  const attemptBudgetExhausted = (route: RouteResult): boolean => (
+    (boundedRelay || accountPoolRetryEnabled(route)) && totalAttempts >= maxTotalAttempts
+  );
+
   const nextFallback = (): { route?: RouteResult; retryAfterMs?: number } => {
     if (fallbackAttempts >= failoverPolicy.maxFallbackAttempts) return {};
     fallbackRoutes ??= buildFallbackRoutes();
     let retryAfterMs: number | undefined;
     for (let index = 0; index < fallbackRoutes.length; index += 1) {
       const route = fallbackRoutes[index]!;
-      const cooldown = smartFailover ? cooldownRemaining(routeKey(route)) : 0;
+      if (attemptBudgetExhausted(route)) continue;
+      const cooldown = routeCooldown(route);
       if (cooldown === 0) {
         fallbackRoutes.splice(index, 1);
         return { route };
@@ -882,12 +900,17 @@ async function handleProxyRequest(c: any): Promise<Response> {
     failure?: RelayFailure;
     fromUpstream: boolean;
   }> => {
+    const accountPoolRetry = accountPoolRetryEnabled(route);
+    if (accountPoolRetry) enableRelayBudget();
     checkRelayAbort();
     const attempt = buildAttempt(route);
     checkRelayAbort();
     discardPendingResponse();
     lastAttempt = attempt;
-    if (route !== previousAttemptRoute) retryIndexForRoute = 0;
+    if (route !== previousAttemptRoute) {
+      retryIndexForRoute = 0;
+      didAccountPoolRetry = false;
+    }
     if ('localResponse' in attempt) {
       console.warn(attempt.logTag, {
         request_id: requestId,
@@ -927,6 +950,12 @@ async function handleProxyRequest(c: any): Promise<Response> {
     const firstByteTimeout = createRelayTimeout(headerLimit, 'Upstream response start timeout');
     const attemptSignal = AbortSignal.any([relaySignal, firstByteTimeout.signal]);
     const proxyStart = nowPerfMs();
+    const observeAttempt = (status: number, reason?: string) => {
+      upstreamAttempts.add({
+        channel: route.channelName, model: route.resolvedModel ?? attempt.requestModel,
+        at: Date.now(), ms: elapsedPerfMs(proxyStart), status, reason,
+      });
+    };
     let upstreamResponse: Response | undefined;
     let failure: RelayFailure | undefined;
     let fromUpstream = true;
@@ -948,12 +977,13 @@ async function handleProxyRequest(c: any): Promise<Response> {
       const inspectionPolicy = progressMs > 0
         ? { ...failoverPolicy, firstProgressTimeoutMs: Math.max(1, progressMs - elapsedPerfMs(proxyStart)) }
         : failoverPolicy;
-      const inspected = await inspectResponse(upstreamResponse, inspectionPolicy, relaySignal);
+      const inspected = await inspectResponse(upstreamResponse, inspectionPolicy, relaySignal, accountPoolRetry);
       upstreamResponse = inspected.response;
       checkRelayAbort();
       failure = inspected.failure;
     } catch (error) {
       void upstreamResponse?.body?.cancel().catch(() => undefined);
+      if (!clientSignal.aborted && totalTimeout?.signal.aborted) observeAttempt(0, 'total_timeout');
       checkRelayAbort();
       const timedOut = firstByteTimeout.signal.aborted || (error instanceof Error && error.name === 'TimeoutError');
       const progressExpired = firstByteTimeout.signal.aborted && headerLimit < upstreamTimeoutMs;
@@ -963,16 +993,21 @@ async function handleProxyRequest(c: any): Promise<Response> {
       failure = { kind: progressExpired ? 'first_progress_timeout' : timedOut ? 'timeout' : 'network_error' };
       fromUpstream = false;
     }
-    const decision = failure ? decideFailure(failoverPolicy, failure, retryIndexForRoute) : undefined;
-    // Publish a retry's cooldown before its slot can hand off to another request.
-    if (smartFailover && decision && decision.cooldownMs > 0) noteCooldown(routeKey(route), decision.cooldownMs);
+    observeAttempt(fromUpstream ? upstreamResponse.status : 0, failure?.kind);
+    const decision = failure
+      ? decideFailure(failoverPolicy, failure, retryIndexForRoute, accountPoolRetry, didAccountPoolRetry)
+      : undefined;
+    // Publish terminal cooldowns before releasing a retry slot, but let the pool retry go first.
+    if (decision && !decision.accountPoolRetry && (smartFailover || accountPoolRetry)) {
+      noteCooldown(routeKey(route), decision.cooldownMs);
+    }
     return { response: upstreamResponse, decision, failure, fromUpstream };
   };
 
   try {
     checkRelayAbort();
     let route = initialRoute;
-    const initialCooldown = smartFailover ? cooldownRemaining(routeKey(route)) : 0;
+    const initialCooldown = routeCooldown(route);
     if (initialCooldown > 0) {
       const next = nextFallback();
       if (!next.route) {
@@ -993,7 +1028,10 @@ async function handleProxyRequest(c: any): Promise<Response> {
 
       const key = routeKey(route);
       terminalReason = !result.fromUpstream && !failoverReason ? decision.reason : null;
-      if (decision.action === 'return' || totalAttempts >= maxTotalAttempts) break;
+      if (decision.action === 'return' || attemptBudgetExhausted(route)) {
+        if (decision.accountPoolRetry) noteCooldown(key, decision.cooldownMs);
+        break;
+      }
 
       const markFailover = (action: 'retry' | 'switch'): void => {
         terminalReason = null;
@@ -1011,26 +1049,32 @@ async function handleProxyRequest(c: any): Promise<Response> {
         });
       };
 
-      if (decision.action === 'retry' && (!smartFailover || cooldownRemaining(key) === 0)) {
-        await waitForDelay(decision.delayMs, relaySignal);
+      if (decision.action === 'retry' && routeCooldown(route) === 0) {
         const retry = (): ReturnType<typeof runAttempt> | Promise<undefined> => {
           checkRelayAbort();
-          if (smartFailover && cooldownRemaining(key) > 0) return Promise.resolve(undefined);
+          if (routeCooldown(route) > 0) return Promise.resolve(undefined);
           markFailover('retry');
+          didAccountPoolRetry = decision.accountPoolRetry === true;
           return runAttempt(route);
         };
         try {
-          const retried = smartFailover ? await withRetrySlot(key, relaySignal, retry) : await retry();
+          await waitForDelay(decision.delayMs, relaySignal);
+          const retried = smartFailover || accountPoolRetryEnabled(route)
+            ? await withRetrySlot(key, relaySignal, retry) : await retry();
           if (retried) {
             result = retried;
             continue;
           }
         } catch (error) {
+          if (decision.accountPoolRetry && relaySignal.aborted && routeCooldown(route) === 0) {
+            noteCooldown(key, decision.cooldownMs);
+          }
           checkRelayAbort();
           if (!(error instanceof Error) || error.name !== 'RetryQueueFullError') throw error;
         }
       }
 
+      if (decision.accountPoolRetry && routeCooldown(route) === 0) noteCooldown(key, decision.cooldownMs);
       const next = nextFallback();
       if (!next.route) {
         if (next.retryAfterMs != null) {

@@ -31,8 +31,10 @@ interface ConfigEntry {
   providerUuid?: string;
   autoSyncModels?: boolean;
   claudeCodeCompat?: boolean;
+  accountPoolRetry?: boolean;
 }
 
+const ACCOUNT_POOL_RETRY_KEY = '_llmRelayAccountPoolRetry';
 const db = createDbClient();
 const storeReady = Promise.resolve();
 
@@ -83,6 +85,9 @@ function rowToConfigEntry(row: typeof consoleProviders.$inferSelect): ConfigEntr
         value: row.authValue,
       };
 
+  // Keep the flag in the existing per-channel JSON column without exposing it as an extra field.
+  const { [ACCOUNT_POOL_RETRY_KEY]: accountPoolRetry, ...extraFields } = (JSON.parse(row.extraFieldsJson?.trim() || '{}') ?? {}) as Record<string, unknown>;
+
   return {
     type: providerType,
     targetBaseUrl: row.targetBaseUrl,
@@ -92,13 +97,19 @@ function rowToConfigEntry(row: typeof consoleProviders.$inferSelect): ConfigEntr
     routingVisibility: normalizeStoredRoutingVisibility(row.routingVisibility),
     ...(auth ? { auth } : {}),
     ...(row.enabled === 0 ? { enabled: false } : {}),
-    ...(row.extraFieldsJson && row.extraFieldsJson.trim()
-      ? { extraFields: JSON.parse(row.extraFieldsJson) as Record<string, unknown> }
-      : {}),
+    ...(Object.keys(extraFields).length > 0 ? { extraFields } : {}),
+    ...(accountPoolRetry === true ? { accountPoolRetry: true } : {}),
     providerUuid: row.providerUuid || '',
     ...(row.autoSyncModels === 1 ? { autoSyncModels: true } : {}),
     ...(row.claudeCodeCompat === 1 ? { claudeCodeCompat: true } : {}),
   };
+}
+
+function serializeExtraFields(entry: ConfigEntry): string {
+  const extraFields = { ...entry.extraFields };
+  if (entry.accountPoolRetry === true) extraFields[ACCOUNT_POOL_RETRY_KEY] = true;
+  else delete extraFields[ACCOUNT_POOL_RETRY_KEY];
+  return Object.keys(extraFields).length > 0 ? JSON.stringify(extraFields) : '';
 }
 
 function serializeEntry(channelName: string, entry: ConfigEntry, now = Date.now(), providerUuid?: string) {
@@ -112,9 +123,7 @@ function serializeEntry(channelName: string, entry: ConfigEntry, now = Date.now(
     priority: entry.priority ?? 0,
     authHeader: entry.auth?.header ?? null,
     authValue: entry.auth?.value ?? null,
-    extraFieldsJson: entry.extraFields && Object.keys(entry.extraFields).length > 0
-      ? JSON.stringify(entry.extraFields)
-      : '',
+    extraFieldsJson: serializeExtraFields(entry),
     routingVisibility: entry.routingVisibility ?? 'direct',
     enabled: entry.enabled !== false ? 1 : 0,
     autoSyncModels: entry.autoSyncModels ? 1 : 0,
@@ -168,9 +177,7 @@ export async function upsertConsoleProviderEntry(channelName: string, entry: Con
         priority: entry.priority ?? 0,
         authHeader: entry.auth?.header ?? null,
         authValue: entry.auth?.value ?? null,
-        extraFieldsJson: entry.extraFields && Object.keys(entry.extraFields).length > 0
-          ? JSON.stringify(entry.extraFields)
-          : '',
+        extraFieldsJson: serializeExtraFields(entry),
         routingVisibility: entry.routingVisibility ?? 'direct',
         enabled: entry.enabled !== false ? 1 : 0,
         autoSyncModels: entry.autoSyncModels ? 1 : 0,
@@ -197,9 +204,7 @@ export async function updateConsoleProviderEntry(currentChannelName: string, nex
       priority: entry.priority ?? 0,
       authHeader: entry.auth?.header ?? null,
       authValue: entry.auth?.value ?? null,
-      extraFieldsJson: entry.extraFields && Object.keys(entry.extraFields).length > 0
-        ? JSON.stringify(entry.extraFields)
-        : '',
+      extraFieldsJson: serializeExtraFields(entry),
       routingVisibility: entry.routingVisibility ?? 'direct',
       providerUuid: existingUuid,
       enabled: entry.enabled !== false ? 1 : 0,

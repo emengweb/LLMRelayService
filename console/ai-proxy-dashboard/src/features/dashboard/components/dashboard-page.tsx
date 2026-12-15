@@ -1,4 +1,6 @@
 import { useMemo } from "react"
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
+import { ReliabilityPanel } from "./reliability-panel"
 import { useTranslation } from "react-i18next"
 
 import { Card } from "@/components/ui/card"
@@ -37,13 +39,27 @@ function statusColor(code: number | null): string {
   return "var(--lrs-success)"
 }
 
-export function DashboardPage({
-  onUnauthorized,
-  onNavigateToLogs,
-}: {
+type DashboardProps = {
   onUnauthorized: () => void
   onNavigateToLogs: () => void
-}) {
+}
+
+export function DashboardPage(props: DashboardProps) {
+  const { i18n } = useTranslation()
+  const en = i18n.language.startsWith('en')
+  return (
+    <Tabs defaultValue="overview" className="min-w-0 flex-1 gap-0">
+      <TabsList variant="line" aria-label={en ? 'Monitoring' : '监控视图'} className="h-auto w-full justify-start gap-5 rounded-none border-b px-4 sm:px-7">
+        <TabsTrigger className="h-12 flex-none" value="overview">{en ? 'Overview' : '监控概览'}</TabsTrigger>
+        <TabsTrigger className="h-12 flex-none" value="reliability">{en ? 'Channel reliability' : '渠道可靠性'}</TabsTrigger>
+      </TabsList>
+      <TabsContent value="overview" className="mt-0 flex min-w-0 flex-col"><DashboardOverview {...props} /></TabsContent>
+      <TabsContent value="reliability" className="mt-0 min-w-0"><ReliabilityPanel onUnauthorized={props.onUnauthorized} /></TabsContent>
+    </Tabs>
+  )
+}
+
+function DashboardOverview({ onUnauthorized, onNavigateToLogs }: DashboardProps) {
   const { t } = useTranslation()
   const { overview, stats, requests, rangeFilter } = useDashboardStats(onUnauthorized)
 

@@ -1,7 +1,8 @@
 import { useId, useRef, useState } from "react"
-import { Plus, Trash2 } from "lucide-react"
+import { Plus, Terminal, Trash2 } from "lucide-react"
 import { useTranslation } from "react-i18next"
 
+import { InfoHint } from "./route-info"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
@@ -217,8 +218,15 @@ export function RelaySettings({
         totalTimeout: "总超时（毫秒）",
         invalidBudget: "请输入范围内的整数；无效值不会应用，失焦后恢复原值。",
         actionTitle: "错误类型动作",
-        actionHelp: "默认表示使用系统动作。已有触发开关优先于此处的动作设置。",
-        defaultAction: "使用默认动作",
+        actionHelp:
+          "各类型默认跟随上方设置。选择「继承系统策略」可跳过统一设置。触发开关和匹配的自定义规则优先。",
+        defaultAction: "继承智能故障默认处理",
+        smartDefault: "智能故障默认处理",
+        system: "继承系统策略",
+        systemHint:
+          "系统策略：超时、网络错误、HTTP 5xx、首个进展超时、流式错误和无效响应先重试；HTTP 429、额度不足、容量不足和模型不可用先冷却再切换；上游认证错误直接切换。重试受次数和时间限制，耗尽后尝试备用目标。",
+        defaultHint:
+          "统一设置只影响跟随默认处理的类型，不会覆盖单独指定的动作。",
         return: "直接返回错误",
         retry: "重试",
         switch: "切换目标",
@@ -286,8 +294,14 @@ export function RelaySettings({
           "Enter a whole number within the range; invalid values are not applied and revert on blur.",
         actionTitle: "Error actions",
         actionHelp:
-          "Default uses the system action. Existing trigger switches take precedence over action settings.",
-        defaultAction: "Use default action",
+          "Categories follow the smart default unless overridden. System policy bypasses that default. Triggers and matching custom rules take priority.",
+        defaultAction: "Inherit smart default",
+        smartDefault: "Default smart failover action",
+        system: "Inherit system policy",
+        systemHint:
+          "System policy retries timeouts, network errors, HTTP 5xx, early stream errors, missing first progress and invalid responses. HTTP 429, exhausted quota, capacity and unavailable models cool down and switch. Upstream authentication errors switch immediately. Retries are bounded; backups are tried when retries run out.",
+        defaultHint:
+          "Only categories inheriting this default are affected. Explicit choices are preserved.",
         return: "Return the error",
         retry: "Retry",
         switch: "Switch target",
@@ -535,9 +549,23 @@ export function RelaySettings({
       <div className="space-y-4 rounded-xl border border-border p-4">
         <div className="flex items-start justify-between gap-4">
           <div className="space-y-1">
-            <Label htmlFor={`${id}-smart`} className="text-sm font-semibold">
-              {text.smartTitle}
-            </Label>
+            <div className="flex flex-wrap items-center gap-1">
+              <Label htmlFor={`${id}-smart`} className="text-sm font-semibold">
+                {text.smartTitle}
+              </Label>
+              <InfoHint
+                label={text.smartTitle}
+                description={
+                  zh
+                    ? "沿用路由与备用顺序，根据上游错误和初始流状态决定重试、换路或冷却。默认遇到额度不足或限流先冷却当前渠道与模型。使用 Sub2API 等多账号上游时，可在渠道中另开「账号池重试」。已输出的内容不会重放。"
+                    : "Keeps your route order. Upstream errors and early stream failures guide retries, switching and cooldowns. Quota or rate limits normally cool down this channel/model. For pools like Sub2API, enable Account pool retry separately on the channel. Committed output is not replayed."
+                }
+              />
+              <span className="inline-flex items-center gap-1 rounded-md border border-primary/20 bg-primary/10 px-1.5 py-0.5 font-mono text-[10px] leading-none font-semibold text-primary">
+                <Terminal className="size-3" aria-hidden />
+                Geek
+              </span>
+            </div>
             <p className="text-xs text-muted-foreground">{text.smartHelp}</p>
           </div>
           <Switch
@@ -595,6 +623,53 @@ export function RelaySettings({
             </div>
 
             <div className="space-y-3">
+              <div className="space-y-2 rounded-lg border border-border/70 bg-muted/25 p-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-1">
+                    <Label
+                      htmlFor={`${id}-smart-default`}
+                      className="font-semibold"
+                    >
+                      {text.smartDefault}
+                    </Label>
+                    <InfoHint
+                      label={text.smartDefault}
+                      description={text.systemHint}
+                    />
+                  </div>
+                  <Select
+                    value={policy.defaultErrorAction ?? "system"}
+                    onValueChange={(value) =>
+                      onChange({
+                        defaultErrorAction: value as
+                          | RelayErrorAction
+                          | "system",
+                      })
+                    }
+                  >
+                    <SelectTrigger
+                      id={`${id}-smart-default`}
+                      className="w-full sm:w-56"
+                    >
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="system">{text.system}</SelectItem>
+                      {actions.map((action) => (
+                        <SelectItem key={action} value={action}>
+                          {text[action]}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+                <p className="text-xs leading-relaxed text-muted-foreground">
+                  {!policy.defaultErrorAction ||
+                  policy.defaultErrorAction === "system"
+                    ? text.systemHint
+                    : text.defaultHint}
+                </p>
+              </div>
               <div className="space-y-1">
                 <h4 className="text-sm font-semibold">{text.actionTitle}</h4>
                 <p className="text-xs text-muted-foreground">
@@ -613,7 +688,7 @@ export function RelaySettings({
                       onValueChange={(action) => {
                         const next = { ...policy.errorActions }
                         if (action === "default") delete next[key]
-                        else next[key] = action as RelayErrorAction
+                        else next[key] = action as RelayErrorAction | "system"
                         onChange({ errorActions: next })
                       }}
                     >
@@ -627,6 +702,7 @@ export function RelaySettings({
                         <SelectItem value="default">
                           {text.defaultAction}
                         </SelectItem>
+                        <SelectItem value="system">{text.system}</SelectItem>
                         {actions.map((action) => (
                           <SelectItem key={action} value={action}>
                             {text[action]}

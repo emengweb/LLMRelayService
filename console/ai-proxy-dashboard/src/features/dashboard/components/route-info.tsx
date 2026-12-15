@@ -20,6 +20,12 @@ const help = {
 export function RouteInfo({ topic, label }: { topic: keyof typeof help; label: string }) {
   const { i18n } = useTranslation()
   const en = i18n.language.startsWith("en")
+  return <InfoHint label={label} description={help[topic][en ? 1 : 0]} />
+}
+
+export function InfoHint({ label, description }: { label: string; description: string }) {
+  const { i18n } = useTranslation()
+  const en = i18n.language.startsWith("en")
   const [open, setOpen] = useState(false)
   const timer = useRef<number | undefined>(undefined)
   const pinned = useRef(false)
@@ -52,7 +58,7 @@ export function RouteInfo({ topic, label }: { topic: keyof typeof help; label: s
           if (!(e.target as Element).closest('button[aria-haspopup="dialog"]')) dismiss()
         }}>
         <div className="font-semibold text-foreground">{label}</div>
-        <p className="text-muted-foreground">{help[topic][en ? 1 : 0]}</p>
+        <p className="text-muted-foreground">{description}</p>
       </PopoverContent>
     </Popover>
   )

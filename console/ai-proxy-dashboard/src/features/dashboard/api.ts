@@ -9,6 +9,7 @@ import type {
   ConsoleRequestDetail,
   ConsoleSession,
   ConsoleUsageStatsPayload,
+  ReliabilityPayload,
   GatewayFailoverPolicy,
   GatewayFailoverPolicyPayload,
   GatewayModel,
@@ -89,6 +90,10 @@ export function fetchRequests(
   if (sortOrder) params.set('sort_order', sortOrder);
 
   return requestJson(`/__console/api/requests?${params.toString()}`)
+}
+
+export function fetchReliability(query: string): Promise<ReliabilityPayload> {
+  return requestJson(`/__console/api/reliability?${query}`)
 }
 
 export function fetchUsageStats(query?: URLSearchParams): Promise<ConsoleUsageStatsPayload> {

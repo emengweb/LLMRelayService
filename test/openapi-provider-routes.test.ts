@@ -90,6 +90,30 @@ describe('openapi provider routes', () => {
     expect(updatedBody.data.priority).toBe(7);
   });
 
+  it('persists account-pool retry independently of other channel settings', async () => {
+    const path = `/providers/${CHANNEL}`;
+    const save = (body: unknown) => call(path, { method: 'PATCH', body });
+    const created = await call('/providers', { method: 'POST', body: {
+      channelName: CHANNEL, targetBaseUrl: 'https://example.invalid/v1', models: ['one'],
+    } });
+    expect(created.status).toBe(201);
+    expect((await created.json()).data.accountPoolRetry).toBe(false);
+
+    const enabled = await save({ accountPoolRetry: true, responsesMode: 'chat_compat', extraFields: { region: 'test' } });
+    expect((await enabled.json()).data).toMatchObject({ accountPoolRetry: true, extraFields: { region: 'test' } });
+    const edited = await save({ extraFields: null, priority: 4 });
+    expect(edited.status).toBe(200);
+    resetProviderConfigCache();
+    expect((await (await call(path)).json()).data).toMatchObject({
+      accountPoolRetry: true, extraFields: null, responsesMode: 'chat_compat', priority: 4,
+    });
+
+    expect((await save({ accountPoolRetry: 'true' })).status).toBe(400);
+    expect((await save({ accountPoolRetry: false })).status).toBe(200);
+    resetProviderConfigCache();
+    expect((await (await call(path)).json()).data.accountPoolRetry).toBe(false);
+  });
+
   it('answers 404 for every mutation on a missing channel', async () => {
     expect((await call('/providers/ghost')).status).toBe(404);
     expect((await call('/providers/ghost', { method: 'PATCH', body: { priority: 1 } })).status).toBe(404);

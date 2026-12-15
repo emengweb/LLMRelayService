@@ -194,6 +194,7 @@ function toFailoverForm(policy: GatewayFailoverPolicyPayload): FailoverFormState
       retryOnStatusCodes: policy.retryOnStatusCodes, retryOnStatusRanges: policy.retryOnStatusRanges,
       smartFailover: policy.smartFailover ?? false, maxTotalAttempts: policy.maxTotalAttempts ?? 8,
       firstProgressTimeoutMs: policy.firstProgressTimeoutMs ?? 45000, totalTimeoutMs: policy.totalTimeoutMs ?? 120000,
+      defaultErrorAction: policy.defaultErrorAction ?? "system",
       errorActions: policy.errorActions ?? {}, customErrorRules: policy.customErrorRules ?? [],
     },
     enabled: policy.enabled,
@@ -850,10 +851,21 @@ export function RoutesPage({
         fetchProviders(),
         fetchGatewayFailoverPolicy(),
       ])
+      // Validate the entire snapshot before publishing any part of it to the view.
+      if (!Array.isArray(aliasData?.aliases) || !Array.isArray(providerData?.providers)
+        || !Array.isArray(failoverData?.customModelFallbacks)
+        || !Array.isArray(failoverData.retryOnStatusCodes) || !Array.isArray(failoverData.retryOnStatusRanges)
+        || !failoverData.limits?.customModelFallbackRules || !failoverData.limits.customModelFallbacksPerRule
+        || !failoverData.limits.retryAttempts || !failoverData.limits.maxFallbackAttempts) {
+        throw new Error(i18n.language.startsWith("en")
+          ? "Invalid routing data. Check the console API and reload."
+          : "路由配置数据不完整，请检查控制台接口后刷新。")
+      }
+      const form = toFailoverForm(failoverData)
       setAliases(aliasData.aliases)
       setProviders(providerData.providers)
       setFailoverPolicy(failoverData)
-      setFailoverForm(toFailoverForm(failoverData))
+      setFailoverForm(form)
       setError("")
       setFailoverError("")
     } catch (err) {
@@ -863,7 +875,7 @@ export function RoutesPage({
     } finally {
       setLoading(false)
     }
-  }, [handleUnauth])
+  }, [handleUnauth, i18n])
 
   useEffect(() => {
     void load()

@@ -307,6 +307,24 @@ Access `http://localhost:3300` to interact with the web dashboard:
 |:---:|:---:|:---:|
 | ![Routing Rules](docs/screenshots/lrs-routing.png) | ![Model Catalog](docs/screenshots/lrs-models.png) | ![Request Logs](docs/screenshots/lrs-logs.png) |
 
+### Channel reliability
+
+Monitoring → Channel reliability starts with all active channels and models over the last 24 hours. Filter by time, channel, model, outcome or error type. Select a status segment to zoom in or click a ranking or error to narrow the sample. Empty segments mean no samples. Success rate uses the filtered denominator; filtering to failures does not measure overall availability. Mean, P95 and time to first token (TTFT) use valid successful samples only. HTTP 499 is excluded.
+
+- **Final requests** read up to 50,000 recent completed log records before filtering. HTTP 2xx counts as success on the final channel and forwarded model. End-to-end latency includes failover waits. Retention and truncation limit coverage.
+- **Upstream attempts** count retries and failures before switching separately. A process-local ring holds at most 20,000 attempts, queried over up to 24 hours and lost on restart. Latency ends at response start or the smart verdict, not generation completion. Neither view adds database writes.
+
+### Smart failover and account pools
+
+Enable recovery and smart failover under Routing → Failover. Smart decisions preserve route order: primary, remaining alias targets, custom fallbacks, then global candidates. Defaults are 8 total attempts, 45 seconds to first streaming progress and a 120-second recovery budget. Output already committed to the client is not replayed.
+
+**Default smart failover action** starts on “Inherit system policy”. Timeouts, network failures, HTTP 5xx, missing first progress, stream errors and invalid responses retry. HTTP 429, exhausted quota, capacity and unavailable models cool down and switch; upstream authentication errors switch immediately. Choose return, retry, switch or cool down and switch to change the common default.
+
+Individual categories inherit this setting unless explicitly assigned an action or set to “Inherit system policy”, which bypasses the common default. Triggers and matching custom rules still apply. To retry only quota and rate limits across channels, set those two categories to Retry and set same-channel retries to 1.
+
+Quota exhaustion and HTTP 429 normally cool down the channel/model pair in smart mode. For a multi-account upstream such as Sub2API, enable **Account pool retry** per channel (off by default) to try the same channel/model once before switching on eligible failures. Retry-After, cancellation and attempt/time limits still apply. Account selection is up to the upstream; success is not guaranteed. Pool retries do not stack with regular retries. An explicit return, disabled recovery or disabled rate limit trigger prevents the corresponding retry.
+
+
 *   **Monitor**: Real-time TTFT metrics, cache hit rate distribution, token trends, and traffic share by provider.
 *   **Providers**: Enable/disable channels, adjust priority, probe reachability, configure 24h auto-sync, and import/export configs.
 *   **Routes**: Configure virtual aliases, multi-target cascades, and failure mitigation policies.

@@ -11,6 +11,7 @@ export interface RelayDecision {
   reason: string;
   delayMs: number;
   cooldownMs: number;
+  accountPoolRetry?: true;
 }
 
 export const MAX_RETRY_DELAY_MS = 2_147_483_647;
@@ -109,7 +110,17 @@ const defaultActions = new Map<string, RelayErrorAction>([
   ['invalid_response', 'retry'],
 ]);
 
-export function decideFailure(policy: GatewayFailoverPolicy, failure: RelayFailure, retryIndex: number): RelayDecision {
+export function isAccountPoolFailure(failure: RelayFailure): boolean {
+  return failure.kind === 'quota' || failure.kind === 'status_429' || failure.status === 429;
+}
+
+export function decideFailure(
+  policy: GatewayFailoverPolicy,
+  failure: RelayFailure,
+  retryIndex: number,
+  accountPoolRetry = false,
+  afterAccountPoolRetry = false,
+): RelayDecision {
   const { kind, status } = failure;
   const is5xx = status != null && status >= 500 && status <= 599;
   const category = kind === 'status' ? (status === 429 ? 'status_429' : is5xx ? 'status_5xx' : kind) : kind;
@@ -117,9 +128,28 @@ export function decideFailure(policy: GatewayFailoverPolicy, failure: RelayFailu
   const stop: RelayDecision = { action: 'return', reason, delayMs: 0, cooldownMs: 0 };
   if (!policy.enabled) return stop;
 
-  const canRetry = retryIndex < policy.retryAttempts;
+  const canRetry = !afterAccountPoolRetry && retryIndex < policy.retryAttempts;
   const canSwitch = policy.maxFallbackAttempts > 0;
   const statusEnabled = status != null && shouldTriggerFailover(policy, { kind: 'status', status });
+  const statusTriggerDisabled = ((status === 408 || status === 429 || is5xx) && !statusEnabled)
+    || (kind === 'status_429' && !policy.retryOnStatusCodes.includes(429));
+  const custom = customActions.get(failure);
+  // Only configured, recoverable categories inherit the smart default. Unknown client
+  // errors must not become replayable when an operator chooses 'retry' globally.
+  const selected = defaultActions.has(category)
+    ? policy.errorActions[category] ?? (policy.smartFailover ? policy.defaultErrorAction : undefined)
+    : undefined;
+  const override = custom ?? (selected === 'system' ? undefined : selected);
+  if (accountPoolRetry && isAccountPoolFailure(failure)) {
+    if (override === 'return' || statusTriggerDisabled) return stop;
+    // An ordinary retry already spent this route's chance to try another pool account.
+    const retryAfter = failure.retryAfterMs ?? 0;
+    const cooldownMs = Math.max(COOLDOWN_DEFAULT_MS, retryAfter);
+    if (retryIndex === 0) {
+      return { ...stop, action: 'retry', delayMs: retryAfter, cooldownMs, accountPoolRetry: true };
+    }
+    return { ...stop, action: canSwitch ? 'switch' : 'return', cooldownMs };
+  }
   if (!policy.smartFailover) {
     const enabled = kind === 'timeout' ? policy.retryOnTimeout : kind === 'network_error' ? policy.retryOnNetworkError : (
       kind === 'status' && statusEnabled
@@ -132,16 +162,14 @@ export function decideFailure(policy: GatewayFailoverPolicy, failure: RelayFailu
     if (!policy.retryOnTimeout) return stop;
   } else if (kind === 'network_error') {
     if (!policy.retryOnNetworkError) return stop;
-  } else if ((status === 408 || status === 429 || is5xx) && !statusEnabled) {
+  } else if (statusTriggerDisabled) {
     return stop;
   }
 
-  const custom = customActions.get(failure);
   if (kind === 'status' && !statusEnabled && !custom) return stop;
   // An explicit client error status inside an otherwise successful response is not enough to replay it.
   if ((kind === 'stream_error' || kind === 'invalid_response') && status != null && status >= 400 && !statusEnabled && !custom) return stop;
-  const action = custom ?? (defaultActions.has(category) ? policy.errorActions[category] : undefined)
-    ?? defaultActions.get(category) ?? (kind === 'status' ? 'retry' : 'return');
+  const action = override ?? defaultActions.get(category) ?? (kind === 'status' ? 'retry' : 'return');
   const retryAfter = Math.max(0, Math.min(MAX_RETRY_DELAY_MS, failure.retryAfterMs ?? 0));
   if (action === 'cooldown') {
     return { ...stop, action: canSwitch ? 'switch' : 'return', cooldownMs: Math.max(COOLDOWN_DEFAULT_MS, retryAfter) };

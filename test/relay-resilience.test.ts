@@ -200,6 +200,29 @@ describe('relay failover decisions', () => {
     expect(decideFailure(policy({ retryOnNetworkError: false }), { kind: 'network_error' }, 0).action).toBe('return');
   });
 
+  it.each([true, false])('preserves pool retry opt-outs and does not stack after an ordinary retry (smart=%s)', async (smartFailover) => {
+    const configured = policy({
+      smartFailover,
+      retryOnStatusCodes: [],
+      customErrorRules: [{ field: 'message', keyword: 'do not replay', statuses: [], action: 'return' }],
+    });
+    for (const [status, code, message, optedOut] of [
+      [429, 'insufficient_quota', '', true],
+      [200, 'rate_limit_exceeded', '', true],
+      [402, 'insufficient_quota', 'do not replay', true],
+      [402, 'insufficient_quota', '', false],
+    ] as const) {
+      const upstream = Response.json({ error: { code, message } }, { status });
+      const { response, failure } = await inspectResponse(upstream, configured, signal, true);
+      expect(decideFailure(configured, failure!, 0, true).action).toBe(optedOut ? 'return' : 'retry');
+      expect(decideFailure(configured, failure!, 1, true).action).toBe(optedOut ? 'return' : 'switch');
+      await response.body?.cancel();
+    }
+    const rateLimit = { kind: 'status', status: 429 };
+    expect(decideFailure(policy({ smartFailover, errorActions: { status_429: 'return' } }), rateLimit, 0, true).action).toBe('return');
+    expect(decideFailure(policy({ smartFailover, enabled: false }), rateLimit, 0, true).action).toBe('return');
+  });
+
   it('switches and cools down on rate limit or capacity, and switches only on structured upstream auth', async () => {
     for (const [status, code, kind] of [
       [503, 'overloaded_error', 'capacity'], [429, 'insufficient_quota', 'quota'], [401, 'invalid_api_key', 'upstream_auth'],

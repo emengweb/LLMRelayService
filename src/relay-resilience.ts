@@ -1,5 +1,5 @@
 import type { GatewayFailoverPolicy } from './gateway-failover';
-import { asRecord, classifyError, embeddedErrorStatus, MAX_RETRY_DELAY_MS, parseRetryAfter, type RelayFailure } from './relay-resilience-errors';
+import { asRecord, classifyError, embeddedErrorStatus, isAccountPoolFailure, MAX_RETRY_DELAY_MS, parseRetryAfter, type RelayFailure } from './relay-resilience-errors';
 import { SsePrefix } from './relay-resilience-sse';
 
 export { decideFailure, type RelayDecision, type RelayFailure } from './relay-resilience-errors';
@@ -39,7 +39,9 @@ function transportFailure(kind: string, status: number, message: string): Inspec
 }
 
 /** Peek only before delivering the body. The caller must forward or cancel the returned response. */
-export async function inspectResponse(response: Response, policy: GatewayFailoverPolicy, signal: AbortSignal): Promise<Inspection> {
+export async function inspectResponse(
+  response: Response, policy: GatewayFailoverPolicy, signal: AbortSignal, accountPoolRetry = false,
+): Promise<Inspection> {
   if (signal.aborted) {
     void response.body?.cancel(signal.reason).catch(() => undefined);
     throw signal.reason;
@@ -47,14 +49,19 @@ export async function inspectResponse(response: Response, policy: GatewayFailove
 
   const httpError = response.status >= 400;
   const originalFailure: RelayFailure | undefined = httpError ? { kind: 'status', status: response.status } : undefined;
-  if (!policy.enabled || !policy.smartFailover) return { response, failure: originalFailure };
+  if (!policy.enabled || (!policy.smartFailover && !accountPoolRetry)) return { response, failure: originalFailure };
   const retryAfterMs = parseRetryAfter(response.headers.get('retry-after'));
   if (originalFailure && retryAfterMs !== undefined) originalFailure.retryAfterMs = retryAfterMs;
+
+  const inspectError = (error: unknown, fallback: 'status' | 'stream_error' | 'invalid_response', status: number) => {
+    const failure = classifyError(policy, error, fallback, status, retryAfterMs);
+    return policy.smartFailover || isAccountPoolFailure(failure) ? failure : originalFailure;
+  };
 
   const mediaType = response.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase();
   const isSse = response.ok && mediaType === 'text/event-stream';
   const isJson = mediaType === 'application/json' || mediaType?.endsWith('+json');
-  if (!response.body) return { response, failure: isSse ? { kind: 'invalid_response' } : originalFailure };
+  if (!response.body) return { response, failure: isSse && policy.smartFailover ? { kind: 'invalid_response' } : originalFailure };
   if (!isSse && (!isJson || (!response.ok && !httpError) || Number(response.headers.get('content-length')) > JSON_PEEK_BYTES)) {
     return { response, failure: originalFailure };
   }
@@ -141,11 +148,11 @@ export async function inspectResponse(response: Response, policy: GatewayFailove
       signal.throwIfAborted();
       pending = undefined;
       if (next.done) {
-        if (sse) return forward({ kind: 'invalid_response' });
+        if (sse) return forward(policy.smartFailover ? { kind: 'invalid_response' } : undefined);
         const observed = jsonError(json + jsonDecoder!.decode(), httpError);
-        return forward(observed ? classifyError(
-          policy, observed.error, httpError ? 'status' : 'invalid_response',
-          httpError ? response.status : observed.status ?? response.status, retryAfterMs,
+        return forward(observed ? inspectError(
+          observed.error, httpError ? 'status' : 'invalid_response',
+          httpError ? response.status : observed.status ?? response.status,
         ) : originalFailure);
       }
       const bytes = next.value;
@@ -155,9 +162,7 @@ export async function inspectResponse(response: Response, policy: GatewayFailove
       if (sse) {
         const observation = sse.push(sample);
         if (observation === 'pass') return forward();
-        if (observation) return forward(classifyError(
-          policy, observation.error, 'stream_error', observation.status ?? response.status, retryAfterMs,
-        ));
+        if (observation) return forward(inspectError(observation.error, 'stream_error', observation.status ?? response.status));
       } else {
         json += jsonDecoder!.decode(sample, { stream: true });
         // Key order cannot identify an error. Read until EOF or the byte/time cap.
@@ -170,7 +175,7 @@ export async function inspectResponse(response: Response, policy: GatewayFailove
       abortReading(signal.reason);
       throw signal.reason;
     }
-    if (!sse) return forward(originalFailure);
+    if (!sse || !policy.smartFailover) return forward(originalFailure);
     abortReading(error);
     if (error === deadline) return transportFailure('first_progress_timeout', 504, 'No upstream progress before the deadline');
     if (asRecord(error)?.name === 'TimeoutError') return transportFailure('timeout', 504, 'Upstream body timed out');
