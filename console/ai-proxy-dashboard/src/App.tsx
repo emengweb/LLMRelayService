@@ -6,7 +6,7 @@ import { DetailPage } from "@/features/dashboard/components/detail-page"
 import { ApiDocsPage } from "@/features/dashboard/components/api-docs-page"
 import { KeysPage } from "@/features/dashboard/components/keys-page"
 import { LogsPage } from "@/features/dashboard/components/logs-page"
-import { NavBar } from "@/features/dashboard/components/nav-bar"
+import { MobileNav, NavBar } from "@/features/dashboard/components/nav-bar"
 import { ProvidersPage } from "@/features/dashboard/components/providers-page"
 import { ModelsPage } from "@/features/dashboard/components/models-page"
 import { RoutesPage } from "@/features/dashboard/components/routes-page"
@@ -151,22 +151,28 @@ export function App() {
   }
 
   return (
-    <div className="flex h-screen flex-col overflow-hidden bg-card text-foreground">
+    <div className="flex h-screen h-dvh flex-col overflow-hidden bg-card text-foreground">
       <NavBar
         activePage={activePage}
         onNavigate={(page) => navigate({ page })}
         logoutPending={logoutPending}
         onLogout={handleLogout}
       />
-      <main className={`flex-1 ${activePage === "logs" ? "overflow-hidden" : "overflow-y-auto"}`}>
+      <main className={`lrs-content min-h-0 min-w-0 flex-1 ${route.page === "logs" ? "overflow-auto lg:overflow-hidden" : "overflow-auto"}`}>
         <div
-          className={`mx-auto flex ${activePage === "logs" ? "h-full" : "min-h-[calc(100vh-4.25rem)]"} max-w-[1540px] flex-col ${
-            activePage === "monitor" ? "" : "px-5 py-5 lg:px-8 lg:py-7"
+          className={`mx-auto flex min-w-0 ${route.page === "logs" ? "min-h-full lg:h-full" : "min-h-full"} max-w-[1540px] flex-col ${
+            activePage === "monitor" ? "" : "px-4 py-4 sm:px-5 sm:py-5 lg:px-8 lg:py-7"
           }`}
         >
           {renderPage()}
         </div>
       </main>
+      <MobileNav
+        activePage={activePage}
+        onNavigate={(page) => navigate({ page })}
+        logoutPending={logoutPending}
+        onLogout={handleLogout}
+      />
     </div>
   )
 }

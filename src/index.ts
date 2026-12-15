@@ -21,7 +21,8 @@ import { ensureModelCatalogLoaded, lookupModelContext, lookupModelReasoning } fr
 import { initializeTokenEstimator } from './token-estimator';
 import { applyCorsHeaders, createCorsPreflightResponse, withCorsHeaders } from './cors';
 import { getGatewayTimeoutSettings, selectUpstreamFirstByteTimeoutMs } from './gateway-timeouts';
-import { describeFailoverTrigger, getCustomModelFallbackModels, getGatewayFailoverPolicy, shouldTriggerFailover, type FailoverTrigger, type GatewayFailoverPolicy } from './gateway-failover';
+import { getCustomModelFallbackModels, getGatewayFailoverPolicy } from './gateway-failover';
+import { decideFailure, inspectResponse, cooldownRemaining, withRetrySlot, noteCooldown, waitForDelay, type RelayDecision, type RelayFailure } from './relay-resilience';
 import {
   convertResponsesRequestToChatCompletions,
   createResponsesChatCompatErrorResponse,
@@ -191,17 +192,21 @@ function captureOriginalHeaders(headers: Headers): Record<string, string> {
   return result;
 }
 
-function createUpstreamResponseStartTimeout(timeoutMs: number): { signal: AbortSignal; clear: () => void } {
+function createRelayTimeout(timeoutMs: number, message: string) {
   const controller = new AbortController();
-  const timer = setTimeout(() => {
-    controller.abort(new DOMException('Upstream response start timeout', 'TimeoutError'));
-  }, timeoutMs);
+  const deadline = nowPerfMs() + timeoutMs;
+  const expire = () => controller.abort(new DOMException(message, 'TimeoutError'));
+  const timer = setTimeout(expire, timeoutMs);
   if (typeof timer === 'object' && 'unref' in timer) {
     (timer as NodeJS.Timeout).unref();
   }
 
   return {
     signal: controller.signal,
+    enforce: () => {
+      if (nowPerfMs() >= deadline) expire();
+      controller.signal.throwIfAborted();
+    },
     clear: () => clearTimeout(timer),
   };
 }
@@ -359,8 +364,6 @@ async function handleProxyRequest(c: any): Promise<Response> {
   const requestId = crypto.randomUUID().slice(0, 8);
   const requestCreatedPerfAt = nowPerfMs();
   const requestCreatedAt = Date.now();
-  let requestChannelName: string | null = null;
-  let resolvedChannelName: string | null = null;
   let lastForwardedPayloadChars = 0;
 
   const emitRequestPerf = (status: number): void => {
@@ -411,16 +414,15 @@ async function handleProxyRequest(c: any): Promise<Response> {
   // 检测 /openai/* 和 /anthropic/* 类型强制前缀
   const typeForced = parseTypeForcedPrefix(url.pathname);
   const lookupPathname = typeForced?.strippedPath ?? url.pathname;
+  const requestedModel = extractModelFromRequestBody(rawPayloadForLog) ?? '';
   const explicitRoute = resolveRoute(lookupPathname, upstreamSearch);
-  const modelRoutedInitialRoute = explicitRoute
-    ? null
-    : resolveRoutesByModel(lookupPathname, upstreamSearch, extractModelFromRequestBody(rawPayloadForLog) ?? '', typeForced?.type)[0] ?? null;
-  const initialRoute = explicitRoute ?? modelRoutedInitialRoute;
-  requestChannelName = explicitRoute?.channelName ?? null;
+  const routeCandidates = explicitRoute
+    ? []
+    : resolveRoutesByModel(lookupPathname, upstreamSearch, requestedModel, typeForced?.type);
+  const initialRoute = explicitRoute ?? routeCandidates[0];
   addPerfPhase(requestPerfPhases, 'route_lookup_ms', elapsedPerfMs(routeLookupStart));
 
   if (!initialRoute) {
-    const requestedModel = extractModelFromRequestBody(rawPayloadForLog);
     const errorMessage = requestedModel
       ? `模型 '${requestedModel}' 未配置或不可用`
       : '未找到有效的服务配置';
@@ -499,28 +501,22 @@ async function handleProxyRequest(c: any): Promise<Response> {
     }
   }
 
-  const requestedModel = extractModelFromRequestBody(rawPayloadForLog) ?? '';
-  const routeCandidates = explicitRoute
-    ? [initialRoute]
-    : resolveRoutesByModel(lookupPathname, upstreamSearch, requestedModel, typeForced?.type);
   const timeoutSettings = await getGatewayTimeoutSettings();
   const failoverPolicy = await getGatewayFailoverPolicy();
-  const customFallbackModels = explicitRoute ? [] : getCustomModelFallbackModels(failoverPolicy, requestedModel);
-  const virtualRouteFallbackCandidates = explicitRoute
-    ? []
-    : routeCandidates.filter((route) => route.virtualModel === requestedModel).slice(1);
+  const smartFailover = failoverPolicy.enabled && failoverPolicy.smartFailover;
   const retryableStreamRequest = isEventStreamRequestBody(rawPayloadForLog);
-  const attemptedRouteKeys = new Set<string>();
+  const clientSignal: AbortSignal = c.req.raw.signal;
+  const totalTimeoutMs = smartFailover ? failoverPolicy.totalTimeoutMs : 0;
+  const maxTotalAttempts = smartFailover ? failoverPolicy.maxTotalAttempts : Infinity;
   const failedRouteChain: string[] = [];
   let failoverReason: string | null = null;
-  let lastFailureTrigger: FailoverTrigger | null = null;
   let sourceRequestType = 'unknown';
 
-  const routeKey = (route: RouteResult): string => `${route.channelName}:${route.resolvedModel ?? requestedModel}:${route.targetUrl}`;
+  const routeKey = (route: RouteResult): string => JSON.stringify([route.channelName, route.resolvedModel ?? requestedModel]);
   const describeRoute = (route: RouteResult): string => route.resolvedModel
     ? `${route.channelName}:${route.resolvedModel}`
     : route.channelName;
-  const isFallbackRoute = (route: RouteResult): boolean => routeKey(route) !== routeKey(initialRoute);
+  const isFallbackRoute = (route: RouteResult): boolean => route !== initialRoute;
   /** alias 路由默认隐藏上游真实模型名，把响应里出现的真实模型名改回 alias 名。 */
   const buildModelRewriteForRoute = (route: RouteResult): { from: string; to: string } | undefined => {
     if (!route.virtualModel || !route.resolvedModel) return undefined;
@@ -530,22 +526,23 @@ async function handleProxyRequest(c: any): Promise<Response> {
   };
 
   const buildFallbackRoutes = (): RouteResult[] => {
-    if (explicitRoute || failoverPolicy.maxFallbackAttempts <= 0) {
-      return [];
-    }
-    const customRoutes = customFallbackModels.length > 0
-      ? resolveRoutesForFallbackModels(lookupPathname, upstreamSearch, customFallbackModels, typeForced?.type)
-      : [];
+    if (explicitRoute || !failoverPolicy.enabled || failoverPolicy.maxFallbackAttempts <= 0) return [];
+
+    const virtualRouteFallbackCandidates = initialRoute.virtualModel ? routeCandidates.slice(1) : [];
+    const customFallbackModels = getCustomModelFallbackModels(failoverPolicy, requestedModel);
+    const customRoutes = resolveRoutesForFallbackModels(lookupPathname, upstreamSearch, customFallbackModels, typeForced?.type);
     const sitePolicyRoutes = failoverPolicy.modelFallbackMode === 'any_model'
       ? resolveRoutesForAnyModelFallback(lookupPathname, upstreamSearch, typeForced?.type)
       : failoverPolicy.modelFallbackMode === 'same_model'
         ? routeCandidates
         : [];
     const routes = [...virtualRouteFallbackCandidates, ...customRoutes, ...sitePolicyRoutes];
-    const queuedRouteKeys = new Set(activeRoutes.map((route) => routeKey(route)));
+    const seenRouteKeys = new Set([routeKey(initialRoute)]);
     return routes.filter((candidate) => {
       const candidateKey = routeKey(candidate);
-      return !attemptedRouteKeys.has(candidateKey) && !queuedRouteKeys.has(candidateKey);
+      if (seenRouteKeys.has(candidateKey)) return false;
+      seenRouteKeys.add(candidateKey);
+      return true;
     });
   };
 
@@ -777,35 +774,127 @@ async function handleProxyRequest(c: any): Promise<Response> {
     };
   };
 
-  const shouldContinueAfterFailure = (policy: GatewayFailoverPolicy, trigger: FailoverTrigger, attemptIndex: number): boolean => {
-    if (!shouldTriggerFailover(policy, trigger)) return false;
-    if (attemptIndex < policy.retryAttempts) return true;
-    return fallbackAttempts < policy.maxFallbackAttempts && buildFallbackRoutes().length > 0;
+  const totalTimeout = totalTimeoutMs > 0
+    ? createRelayTimeout(totalTimeoutMs, 'Total upstream timeout')
+    : undefined;
+  const relaySignal = totalTimeout ? AbortSignal.any([clientSignal, totalTimeout.signal]) : clientSignal;
+  const checkRelayAbort = (): void => {
+    clientSignal.throwIfAborted();
+    totalTimeout?.enforce();
+  };
+  let fallbackRoutes: RouteResult[] | undefined;
+  let fallbackAttempts = 0;
+  let totalAttempts = 0;
+  let previousAttemptRoute: RouteResult | undefined;
+  let retryIndexForRoute = 0;
+  let lastAttempt: ReturnType<typeof buildAttempt> | undefined;
+  let pendingResponse: Response | undefined;
+  let terminalReason: string | null = null;
+
+  const discardPendingResponse = (): void => {
+    // A discarded response must not keep the relay waiting on upstream cancellation.
+    void pendingResponse?.body?.cancel().catch(() => undefined);
+    pendingResponse = undefined;
   };
 
-  let activeRoutes = [initialRoute];
-  let activeRouteIndex = 0;
-  let retryIndexForRoute = 0;
-  let fallbackAttempts = 0;
+  const nextFallback = (): { route?: RouteResult; retryAfterMs?: number } => {
+    if (fallbackAttempts >= failoverPolicy.maxFallbackAttempts) return {};
+    fallbackRoutes ??= buildFallbackRoutes();
+    let retryAfterMs: number | undefined;
+    for (let index = 0; index < fallbackRoutes.length; index += 1) {
+      const route = fallbackRoutes[index]!;
+      const cooldown = smartFailover ? cooldownRemaining(routeKey(route)) : 0;
+      if (cooldown === 0) {
+        fallbackRoutes.splice(index, 1);
+        return { route };
+      }
+      retryAfterMs = Math.min(retryAfterMs ?? Infinity, cooldown);
+    }
+    return { retryAfterMs };
+  };
 
-  while (activeRouteIndex < activeRoutes.length) {
-    const route = activeRoutes[activeRouteIndex]!;
-    resolvedChannelName = route.channelName;
-    attemptedRouteKeys.add(routeKey(route));
+  const cooledResponse = (route: RouteResult, retryAfterMs: number): Response => {
+    const response = buildGatewayErrorResponse(route.type, 503, 'All eligible upstream routes are cooling down');
+    response.headers.set('Retry-After', String(Math.ceil(retryAfterMs / 1000)));
+    return response;
+  };
+
+  const buildFailureResponse = (route: RouteResult, err: unknown, timeoutMs: number, timedOut: boolean): Response => {
+    if (timedOut) {
+      const perAttemptTimeoutSeconds = Math.round(timeoutMs / 1000);
+      const attemptsOnRoute = retryIndexForRoute + 1;
+      const timeoutDetail = attemptsOnRoute > 1
+        ? `No first byte received within ${perAttemptTimeoutSeconds}s per attempt (${attemptsOnRoute} attempts, ~${perAttemptTimeoutSeconds * attemptsOnRoute}s total)`
+        : `No first byte received within ${perAttemptTimeoutSeconds}s`;
+      return buildGatewayErrorResponse(route.type, 504, 'Upstream timeout', timeoutDetail);
+    }
+    return buildGatewayErrorResponse(route.type, 502, 'Upstream request failed', err instanceof Error ? err.message : String(err));
+  };
+
+  const finalizeAttempt = (upstreamResponse: Response, attempt: ReturnType<typeof buildAttempt>, fromUpstream = false): Response => {
+    const { route } = attempt;
+    const isLocal = 'localResponse' in attempt;
+    if (fromUpstream && !isLocal && attempt.adaptResponsesToChatCompletions) {
+      upstreamResponse = transformChatCompletionsResponseToResponses(upstreamResponse);
+    }
+    saveRequestLogForAttempt({
+      route,
+      upstreamTargetUrl: attempt.upstreamTargetUrl,
+      requestModel: attempt.requestModel,
+      forwardedPayloadForStore: isLocal ? null : attempt.forwardedPayloadForStore,
+      forwardedSummaryForLog: isLocal ? null : attempt.forwardedSummaryForLog,
+      headersSummary: attempt.headersSummary,
+      failoverFrom: isFallbackRoute(route) ? describeRoute(initialRoute) : null,
+      failoverChain: [...failedRouteChain],
+      failoverReason: terminalReason ?? failoverReason,
+      retryAttempt: retryIndexForRoute,
+    });
+    console.log('[RES]', { request_id: requestId, status: upstreamResponse.status, status_text: upstreamResponse.statusText });
+    const finalizeStart = nowPerfMs();
+    const response = finalizeProxyResponse({
+      response: upstreamResponse,
+      requestId,
+      path: url.pathname + url.search,
+      shouldLog: isLocal || c.req.method === 'POST',
+      createdAt: requestCreatedAt,
+      createdAtPerf: requestCreatedPerfAt,
+      upstreamType: route.type,
+      truncatePayloadForLog,
+      requestBody: (isLocal ? rawPayloadForLog : attempt.forwardedPayload) ?? undefined,
+      bodyIdleTimeoutMs: fromUpstream ? timeoutSettings.responseIdleTimeoutMs : undefined,
+      rewriteModel: fromUpstream ? buildModelRewriteForRoute(route) : undefined,
+    });
+    addPerfPhase(requestPerfPhases, 'finalize_response_ms', elapsedPerfMs(finalizeStart));
+    if (fromUpstream) {
+      const analyticsStart = nowPerfMs();
+      try {
+        c.env?.LLM_STATUS?.writeDataPoint({
+          indexes: [route.channelName],
+          blobs: [attempt.requestModel, url.pathname, '', String(response.status)],
+          doubles: [0, 0, 0, 0, 0, 0, response.status],
+        });
+      } catch (e) {
+        console.error('[AE write error]', e);
+      }
+      addPerfPhase(requestPerfPhases, 'analytics_write_ms', elapsedPerfMs(analyticsStart));
+    }
+    emitRequestPerf(response.status);
+    return response;
+  };
+
+  const runAttempt = async (route: RouteResult): Promise<{
+    response: Response;
+    decision?: RelayDecision;
+    failure?: RelayFailure;
+    fromUpstream: boolean;
+  }> => {
+    checkRelayAbort();
     const attempt = buildAttempt(route);
+    checkRelayAbort();
+    discardPendingResponse();
+    lastAttempt = attempt;
+    if (route !== previousAttemptRoute) retryIndexForRoute = 0;
     if ('localResponse' in attempt) {
-      saveRequestLogForAttempt({
-        route: attempt.route,
-        upstreamTargetUrl: attempt.upstreamTargetUrl,
-        requestModel: attempt.requestModel,
-        forwardedPayloadForStore: null,
-        forwardedSummaryForLog: null,
-        headersSummary: attempt.headersSummary,
-        failoverFrom: isFallbackRoute(attempt.route) ? describeRoute(initialRoute) : null,
-        failoverChain: [...failedRouteChain],
-        failoverReason,
-        retryAttempt: retryIndexForRoute,
-      });
       console.warn(attempt.logTag, {
         request_id: requestId,
         path: url.pathname + url.search,
@@ -818,24 +907,13 @@ async function handleProxyRequest(c: any): Promise<Response> {
         target_url: attempt.upstreamTargetUrl,
         headers: attempt.headersSummary,
       });
-      console.log('[RES]', { request_id: requestId, status: attempt.localResponse.status, status_text: attempt.localResponse.statusText || 'Error' });
-      const finalizeStart = nowPerfMs();
-      const response = finalizeProxyResponse({
-        response: attempt.localResponse,
-        requestId,
-        path: url.pathname + url.search,
-        shouldLog: true,
-        createdAt: requestCreatedAt,
-        createdAtPerf: requestCreatedPerfAt,
-        upstreamType: attempt.route.type,
-        truncatePayloadForLog,
-        requestBody: rawPayloadForLog ?? undefined,
-      });
-      addPerfPhase(requestPerfPhases, 'finalize_response_ms', elapsedPerfMs(finalizeStart));
-      emitRequestPerf(response.status);
-      return response;
+      return { response: attempt.localResponse, fromUpstream: false };
     }
 
+    if (previousAttemptRoute === route) retryIndexForRoute += 1;
+    else if (previousAttemptRoute) fallbackAttempts += 1;
+    previousAttemptRoute = route;
+    totalAttempts += 1;
     console.log('[REQ_HEADERS_FWD]', {
       request_id: requestId,
       path: url.pathname + url.search,
@@ -850,176 +928,140 @@ async function handleProxyRequest(c: any): Promise<Response> {
       timeoutSettings,
       retryableStreamRequest,
     );
-    let upstreamResponse: Response;
+    const firstByteTimeout = createRelayTimeout(upstreamTimeoutMs, 'Upstream response start timeout');
+    const attemptSignal = AbortSignal.any([relaySignal, firstByteTimeout.signal]);
     const proxyStart = nowPerfMs();
+    let upstreamResponse: Response | undefined;
+    let failure: RelayFailure | undefined;
+    let fromUpstream = true;
     try {
-      const upstreamResponseStartTimeout = createUpstreamResponseStartTimeout(upstreamTimeoutMs);
       try {
         upstreamResponse = await proxy(attempt.upstreamTargetUrl, {
           raw: c.req.raw.clone(),
           headers: attempt.forwardHeaders,
           body: attempt.body,
-          signal: upstreamResponseStartTimeout.signal,
+          signal: attemptSignal,
         });
       } finally {
-        upstreamResponseStartTimeout.clear();
+        firstByteTimeout.clear();
+        addPerfPhase(requestPerfPhases, 'proxy_ms', elapsedPerfMs(proxyStart));
       }
-      addPerfPhase(requestPerfPhases, 'proxy_ms', elapsedPerfMs(proxyStart));
-    } catch (err: any) {
-      addPerfPhase(requestPerfPhases, 'proxy_ms', elapsedPerfMs(proxyStart));
-      const isTimeoutError = err?.name === 'TimeoutError' || err?.name === 'AbortError';
-      const trigger: FailoverTrigger = isTimeoutError ? { kind: 'timeout' } : { kind: 'network_error' };
-      lastFailureTrigger = trigger;
-      if (shouldContinueAfterFailure(failoverPolicy, trigger, retryIndexForRoute)) {
-        const reason = describeFailoverTrigger(trigger);
-        failoverReason = reason;
-        console.warn('[REQ_FAILOVER_RETRY]', {
+      checkRelayAbort();
+      firstByteTimeout.enforce();
+      const inspected = await inspectResponse(upstreamResponse, failoverPolicy, relaySignal);
+      upstreamResponse = inspected.response;
+      checkRelayAbort();
+      failure = inspected.failure;
+    } catch (error) {
+      void upstreamResponse?.body?.cancel().catch(() => undefined);
+      checkRelayAbort();
+      const timedOut = firstByteTimeout.signal.aborted || (error instanceof Error && error.name === 'TimeoutError');
+      upstreamResponse = buildFailureResponse(route, error, upstreamTimeoutMs, timedOut);
+      failure = { kind: timedOut ? 'timeout' : 'network_error' };
+      fromUpstream = false;
+    }
+    const decision = failure ? decideFailure(failoverPolicy, failure, retryIndexForRoute) : undefined;
+    // Publish a retry's cooldown before its slot can hand off to another request.
+    if (smartFailover && decision && decision.cooldownMs > 0) noteCooldown(routeKey(route), decision.cooldownMs);
+    return { response: upstreamResponse, decision, failure, fromUpstream };
+  };
+
+  try {
+    checkRelayAbort();
+    let route = initialRoute;
+    const initialCooldown = smartFailover ? cooldownRemaining(routeKey(route)) : 0;
+    if (initialCooldown > 0) {
+      const next = nextFallback();
+      if (!next.route) {
+        const response = cooledResponse(route, Math.min(initialCooldown, next.retryAfterMs ?? Infinity));
+        emitRequestPerf(response.status);
+        return response;
+      }
+      failoverReason = 'cooldown';
+      route = next.route;
+    }
+
+    let result = await runAttempt(route);
+    while (true) {
+      pendingResponse = result.response;
+      checkRelayAbort();
+      const { decision, failure } = result;
+      if (!decision) break;
+
+      const key = routeKey(route);
+      terminalReason = !result.fromUpstream && !failoverReason ? decision.reason : null;
+      if (decision.action === 'return' || totalAttempts >= maxTotalAttempts) break;
+
+      const markFailover = (action: 'retry' | 'switch'): void => {
+        terminalReason = null;
+        failoverReason = decision.reason;
+        const attemptedRoute = describeRoute(route);
+        if (!failedRouteChain.includes(attemptedRoute)) failedRouteChain.push(attemptedRoute);
+        console.warn(failure?.kind === 'status' ? '[REQ_FAILOVER_STATUS]' : '[REQ_FAILOVER_RETRY]', {
           request_id: requestId,
-          route: describeRoute(route),
-          target_url: attempt.upstreamTargetUrl,
-          reason,
+          route: attemptedRoute,
+          target_url: lastAttempt?.upstreamTargetUrl,
+          reason: decision.reason,
+          status: failure?.status,
           retry_attempt: retryIndexForRoute,
+          action,
         });
-        if (!failedRouteChain.includes(describeRoute(route))) {
-          failedRouteChain.push(describeRoute(route));
+      };
+
+      if (decision.action === 'retry' && (!smartFailover || cooldownRemaining(key) === 0)) {
+        await waitForDelay(decision.delayMs, relaySignal);
+        const retry = (): ReturnType<typeof runAttempt> | Promise<undefined> => {
+          checkRelayAbort();
+          if (smartFailover && cooldownRemaining(key) > 0) return Promise.resolve(undefined);
+          markFailover('retry');
+          return runAttempt(route);
+        };
+        try {
+          const retried = smartFailover ? await withRetrySlot(key, relaySignal, retry) : await retry();
+          if (retried) {
+            result = retried;
+            continue;
+          }
+        } catch (error) {
+          checkRelayAbort();
+          if (!(error instanceof Error) || error.name !== 'RetryQueueFullError') throw error;
         }
-        if (retryIndexForRoute < failoverPolicy.retryAttempts) {
-          retryIndexForRoute += 1;
-          continue;
+      }
+
+      const next = nextFallback();
+      if (!next.route) {
+        if (next.retryAfterMs != null) {
+          discardPendingResponse();
+          terminalReason = 'cooldown';
+          return finalizeAttempt(cooledResponse(route, next.retryAfterMs), lastAttempt!);
         }
-        const fallbackRoutes = buildFallbackRoutes();
-        if (fallbackRoutes.length > 0 && fallbackAttempts < failoverPolicy.maxFallbackAttempts) {
-          const appendedRoutes = fallbackRoutes.slice(0, failoverPolicy.maxFallbackAttempts - fallbackAttempts);
-          activeRoutes = activeRoutes.concat(appendedRoutes);
-          fallbackAttempts += appendedRoutes.length;
-        }
-        activeRouteIndex += 1;
-        retryIndexForRoute = 0;
-        continue;
+        break;
       }
-
-      const perAttemptTimeoutSeconds = Math.round(upstreamTimeoutMs / 1000);
-      const attemptsOnRoute = retryIndexForRoute + 1;
-      const timeoutDetail = attemptsOnRoute > 1
-        ? `No first byte received within ${perAttemptTimeoutSeconds}s per attempt (${attemptsOnRoute} attempts, ~${perAttemptTimeoutSeconds * attemptsOnRoute}s total)`
-        : `No first byte received within ${perAttemptTimeoutSeconds}s`;
-      const terminalErrorResponse = isTimeoutError
-        ? buildGatewayErrorResponse(route.type, 504, 'Upstream timeout', timeoutDetail)
-        : buildGatewayErrorResponse(route.type, 502, 'Upstream request failed', err?.message || String(err));
-      saveRequestLogForAttempt({
-        route,
-        upstreamTargetUrl: attempt.upstreamTargetUrl,
-        requestModel: attempt.requestModel,
-        forwardedPayloadForStore: attempt.forwardedPayloadForStore,
-        forwardedSummaryForLog: attempt.forwardedSummaryForLog,
-        headersSummary: attempt.headersSummary,
-        failoverFrom: isFallbackRoute(route) ? describeRoute(initialRoute) : null,
-        failoverChain: [...failedRouteChain],
-        failoverReason: failoverReason ?? describeFailoverTrigger(trigger),
-        retryAttempt: retryIndexForRoute,
-      });
-      console.log('[RES]', { request_id: requestId, status: terminalErrorResponse.status, status_text: terminalErrorResponse.statusText || 'Error' });
-      const finalizeStart = nowPerfMs();
-      const response = finalizeProxyResponse({
-        response: terminalErrorResponse,
-        requestId,
-        path: url.pathname + url.search,
-        shouldLog: c.req.method === 'POST',
-        createdAt: requestCreatedAt,
-        createdAtPerf: requestCreatedPerfAt,
-        upstreamType: route.type,
-        truncatePayloadForLog,
-        requestBody: attempt.forwardedPayload ?? undefined,
-      });
-      addPerfPhase(requestPerfPhases, 'finalize_response_ms', elapsedPerfMs(finalizeStart));
-      emitRequestPerf(response.status);
-      return response;
+      markFailover('switch');
+      route = next.route;
+      result = await runAttempt(route);
     }
 
-    // 即使是流式请求，错误状态码也是在开流前返回的（响应体尚未转发给客户端，下面会 cancel 掉），
-    // 此时重试/回退是安全的；只有已经开始流式响应体后才不应重试，而那种情况状态码是 2xx，不会命中 failover。
-    const statusTrigger: FailoverTrigger = { kind: 'status', status: upstreamResponse.status };
-    if (shouldContinueAfterFailure(failoverPolicy, statusTrigger, retryIndexForRoute)) {
-      lastFailureTrigger = statusTrigger;
-      const reason = describeFailoverTrigger(statusTrigger);
-      failoverReason = reason;
-      console.warn('[REQ_FAILOVER_STATUS]', {
-        request_id: requestId,
-        route: describeRoute(route),
-        target_url: attempt.upstreamTargetUrl,
-        status: upstreamResponse.status,
-      });
-      await upstreamResponse.body?.cancel().catch(() => undefined);
-      if (!failedRouteChain.includes(describeRoute(route))) {
-        failedRouteChain.push(describeRoute(route));
-      }
-      if (retryIndexForRoute < failoverPolicy.retryAttempts) {
-        retryIndexForRoute += 1;
-        continue;
-      }
-      const fallbackRoutes = buildFallbackRoutes();
-      if (fallbackRoutes.length > 0 && fallbackAttempts < failoverPolicy.maxFallbackAttempts) {
-        const appendedRoutes = fallbackRoutes.slice(0, failoverPolicy.maxFallbackAttempts - fallbackAttempts);
-        activeRoutes = activeRoutes.concat(appendedRoutes);
-        fallbackAttempts += appendedRoutes.length;
-      }
-      activeRouteIndex += 1;
-      retryIndexForRoute = 0;
-      continue;
-    }
-
-    if (attempt.adaptResponsesToChatCompletions) {
-      upstreamResponse = transformChatCompletionsResponseToResponses(upstreamResponse);
-    }
-
-    saveRequestLogForAttempt({
-      route,
-      upstreamTargetUrl: attempt.upstreamTargetUrl,
-      requestModel: attempt.requestModel,
-      forwardedPayloadForStore: attempt.forwardedPayloadForStore,
-      forwardedSummaryForLog: attempt.forwardedSummaryForLog,
-      headersSummary: attempt.headersSummary,
-      failoverFrom: isFallbackRoute(route) ? describeRoute(initialRoute) : null,
-      failoverChain: [...failedRouteChain],
-      failoverReason,
-      retryAttempt: retryIndexForRoute,
-    });
-
-    console.log('[RES]', { request_id: requestId, status: upstreamResponse.status, status_text: upstreamResponse.statusText });
-    const finalizeStart = nowPerfMs();
-    const response = finalizeProxyResponse({
-      response: upstreamResponse,
-      requestId,
-      path: url.pathname + url.search,
-      shouldLog: c.req.method === 'POST',
-      createdAt: requestCreatedAt,
-      createdAtPerf: requestCreatedPerfAt,
-      upstreamType: route.type,
-      truncatePayloadForLog,
-      requestBody: attempt.forwardedPayload ?? undefined,
-      bodyIdleTimeoutMs: timeoutSettings.responseIdleTimeoutMs,
-      rewriteModel: buildModelRewriteForRoute(route),
-    });
-    addPerfPhase(requestPerfPhases, 'finalize_response_ms', elapsedPerfMs(finalizeStart));
-    const analyticsStart = nowPerfMs();
-    try {
-      c.env.LLM_STATUS?.writeDataPoint({
-        indexes: [route.channelName],
-        blobs: [attempt.requestModel, url.pathname, '', String(response.status)],
-        doubles: [0, 0, 0, 0, 0, 0, response.status],
-      });
-    } catch (e) {
-      console.error('[AE write error]', e);
-    }
-    addPerfPhase(requestPerfPhases, 'analytics_write_ms', elapsedPerfMs(analyticsStart));
-    emitRequestPerf(response.status);
+    return finalizeAttempt(result.response, lastAttempt!, result.fromUpstream);
+  } catch (error) {
+    discardPendingResponse();
+    if (!relaySignal.aborted) throw error;
+    const canceled = clientSignal.aborted;
+    terminalReason = canceled ? 'client_canceled' : 'total_timeout';
+    const status = canceled ? 499 : 504;
+    const response = buildGatewayErrorResponse(
+      lastAttempt?.route.type ?? initialRoute.type,
+      status,
+      canceled ? 'Client closed request' : 'Upstream timeout',
+      canceled ? undefined : `Total upstream time budget of ${totalTimeoutMs}ms exceeded`,
+    );
+    if (lastAttempt) return finalizeAttempt(response, lastAttempt);
+    emitRequestPerf(status);
     return response;
+  } finally {
+    // The overall deadline only governs failover before handing off the response body.
+    totalTimeout?.clear();
   }
-
-  const terminalStatus = lastFailureTrigger?.kind === 'timeout' ? 504 : 502;
-  const response = buildGatewayErrorResponse(initialRoute.type, terminalStatus, 'No failover route available');
-  emitRequestPerf(response.status);
-  return response;
 }
 
 export default app;

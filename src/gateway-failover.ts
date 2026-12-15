@@ -10,7 +10,21 @@ export interface CustomModelFallbackRule {
   fallbacks: string[];
 }
 
+export type RelayErrorAction = 'return' | 'retry' | 'switch' | 'cooldown';
+export interface RelayErrorRule {
+  field: 'code' | 'type' | 'message';
+  keyword: string;
+  statuses: number[];
+  action: RelayErrorAction;
+}
+
 export interface GatewayFailoverPolicy {
+  smartFailover: boolean;
+  maxTotalAttempts: number;
+  firstProgressTimeoutMs: number;
+  totalTimeoutMs: number;
+  errorActions: Partial<Record<string, RelayErrorAction>>;
+  customErrorRules: RelayErrorRule[];
   enabled: boolean;
   retryAttempts: number;
   modelFallbackMode: ModelFallbackMode;
@@ -47,6 +61,12 @@ const SETTINGS_CACHE_TTL_MS = 5_000;
 const SETTINGS_WARNING_INTERVAL_MS = 60_000;
 
 export const CODE_DEFAULT_GATEWAY_FAILOVER_POLICY: GatewayFailoverPolicy = {
+  smartFailover: false,
+  maxTotalAttempts: 8,
+  firstProgressTimeoutMs: 45_000,
+  totalTimeoutMs: 120_000,
+  errorActions: {},
+  customErrorRules: [],
   enabled: true,
   retryAttempts: 1,
   modelFallbackMode: 'same_model',
@@ -187,11 +207,55 @@ function normalizeCustomModelFallbacks(value: unknown, fallback: CustomModelFall
   return Array.from(rules.entries()).map(([model, fallbacks]) => ({ model, fallbacks }));
 }
 
+const errorCategories = new Set([
+  'timeout', 'network_error', 'status_429', 'status_5xx', 'quota', 'capacity',
+  'model_unavailable', 'upstream_auth', 'stream_error', 'first_progress_timeout', 'invalid_response',
+]);
+
+function normalizeAction(action: unknown): RelayErrorAction {
+  if (action === 'return' || action === 'retry' || action === 'switch' || action === 'cooldown') return action;
+  throw new Error('Invalid failover action');
+}
+
+function normalizeActions(value: unknown): GatewayFailoverPolicy['errorActions'] {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('errorActions must be an object');
+  return Object.fromEntries(Object.entries(value).map(([key, action]) => {
+    if (!errorCategories.has(key)) throw new Error('Unknown errorActions category');
+    return [key, normalizeAction(action)];
+  }));
+}
+
+function normalizeErrorRules(value: unknown): RelayErrorRule[] {
+  if (!Array.isArray(value) || value.length > 32) throw new Error('customErrorRules must contain at most 32 entries');
+  return value.map((item, index) => {
+    const field = item?.field;
+    if (field !== 'code' && field !== 'type' && field !== 'message') throw new Error(`Invalid customErrorRules[${index}].field`);
+    const keyword = typeof item.keyword === 'string' ? item.keyword.trim() : '';
+    if (!keyword || keyword.length > 128) throw new Error(`Invalid customErrorRules[${index}].keyword`);
+    const statuses: unknown = item.statuses;
+    if (!Array.isArray(statuses) || statuses.length > 500 || statuses.some(s => !Number.isInteger(s) || s < 100 || s > 599)) {
+      throw new Error(`Invalid customErrorRules[${index}].statuses`);
+    }
+    return { field, keyword, statuses: [...new Set<number>(statuses)], action: normalizeAction(item.action) };
+  });
+}
+
+function budget(value: number, min: number, max: number, name: string): number {
+  if (!Number.isInteger(value) || value < min || value > max) throw new Error(`${name} must be an integer between ${min} and ${max}`);
+  return value;
+}
+
 export function normalizeGatewayFailoverPolicy(
   input: GatewayFailoverPolicyInput,
   defaults = CODE_DEFAULT_GATEWAY_FAILOVER_POLICY,
 ): GatewayFailoverPolicy {
   return {
+    smartFailover: readBoolean(input.smartFailover, defaults.smartFailover),
+    maxTotalAttempts: budget(input.maxTotalAttempts ?? defaults.maxTotalAttempts, 1, 126, 'maxTotalAttempts'),
+    firstProgressTimeoutMs: budget(input.firstProgressTimeoutMs ?? defaults.firstProgressTimeoutMs, 0, 600_000, 'firstProgressTimeoutMs'),
+    totalTimeoutMs: budget(input.totalTimeoutMs ?? defaults.totalTimeoutMs, 0, 900_000, 'totalTimeoutMs'),
+    errorActions: normalizeActions(input.errorActions ?? defaults.errorActions),
+    customErrorRules: normalizeErrorRules(input.customErrorRules ?? defaults.customErrorRules),
     enabled: readBoolean(input.enabled, defaults.enabled),
     retryAttempts: normalizeIntegerInRange(input.retryAttempts, defaults.retryAttempts, 'retryAttempts'),
     modelFallbackMode: normalizeModelFallbackMode(input.modelFallbackMode, defaults.modelFallbackMode),
@@ -215,8 +279,14 @@ function buildPolicyView(input: GatewayFailoverPolicyInput, updatedAt: number | 
 
 function parseStoredPolicy(valueJson: string): GatewayFailoverPolicyInput {
   if (!valueJson.trim()) return {};
-  const parsed = JSON.parse(valueJson) as Record<string, unknown>;
+  const parsed = JSON.parse(valueJson) as GatewayFailoverPolicyInput;
   return {
+    smartFailover: parsed.smartFailover,
+    maxTotalAttempts: parsed.maxTotalAttempts,
+    firstProgressTimeoutMs: parsed.firstProgressTimeoutMs,
+    totalTimeoutMs: parsed.totalTimeoutMs,
+    errorActions: parsed.errorActions,
+    customErrorRules: parsed.customErrorRules,
     enabled: typeof parsed.enabled === 'boolean' ? parsed.enabled : undefined,
     retryAttempts: typeof parsed.retryAttempts === 'number' ? parsed.retryAttempts : undefined,
     modelFallbackMode: typeof parsed.modelFallbackMode === 'string' ? parsed.modelFallbackMode as ModelFallbackMode : undefined,
@@ -270,7 +340,11 @@ export async function getGatewayFailoverPolicy(): Promise<GatewayFailoverPolicyV
 }
 
 export async function updateGatewayFailoverPolicy(input: GatewayFailoverPolicyInput): Promise<GatewayFailoverPolicyView> {
-  const policy = normalizeGatewayFailoverPolicy(input);
+  // PATCH clients may not know newer fields. Read the stored value rather than a
+  // cached/default view so a transient read error cannot reset unrelated rules.
+  const [current] = await getDb().select().from(gatewaySettings).where(eq(gatewaySettings.key, SETTINGS_KEY)).limit(1);
+  const defaults = current ? normalizeGatewayFailoverPolicy(parseStoredPolicy(current.valueJson)) : CODE_DEFAULT_GATEWAY_FAILOVER_POLICY;
+  const policy = normalizeGatewayFailoverPolicy(input, defaults);
   const updatedAt = Date.now();
 
   await getDb()

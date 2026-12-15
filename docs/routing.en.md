@@ -60,6 +60,16 @@ fallback targets: mini, backup:gpt-4o-mini
 
 Here `fast` and `mini` are both virtual model names; each can be bound to a real upstream model and can have its own independent model-level fallback configuration.
 
+## Retry and fallback order
+
+Try the primary target, then the remaining alias targets, custom targets and global candidates. Each channel and resolved model pair is queued once. A retry stays on the current channel; only an actual switch consumes the fallback budget. Explicit channel paths never switch. Disabling global candidates does not disable alias backups or custom rules. Turning off failover stops both retries and switches.
+
+The console supports copying targets, inline completion and drafting rules. Review repeated channel/model pairs under global failover before removing them from the draft. Additional targets, aliases and unresolved entries are retained. Save explicitly. The route map shows configured candidates, not live cooldowns or time budgets.
+
+Smart recovery is opt-in. Defaults: eight attempts including the first, 45 seconds to first SSE progress and 120 seconds total before handoff. Set either timeout to zero to disable it. Enabled triggers and the first matching custom error rule determine whether to return, retry, switch or cool down and switch. Cooldowns honor `Retry-After`; retries are serialized per channel and model in each process (16 waiters). Avoid retries for non-idempotent requests.
+
+Inspection is bounded to small JSON error envelopes (16 KiB, 150 ms) and SSE prefixes (64 KiB). Unknown formats and responses exceeding the inspection window pass through. Never replay a committed stream or a tool call. Cancellation stops retries. A pre-commit deadline returns 504; unavailable cooling candidates may yield 503 with `Retry-After`.
+
 ## Authentication
 
 | Channel type | How the client passes the key |

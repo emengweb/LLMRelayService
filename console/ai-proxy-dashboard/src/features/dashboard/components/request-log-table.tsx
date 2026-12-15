@@ -139,10 +139,11 @@ export function RequestLogTable({
   // 时间 | Key | 渠道 / 模型 | 状态 | 首Token | Tokens | Cache
   if (variant === "compact") {
     return (
-      <div className="flex min-h-0 flex-1 flex-col">
+      <div className="min-w-0 overflow-x-auto lg:flex lg:min-h-0 lg:flex-1 lg:flex-col" tabIndex={0} role="region" aria-label={t("logTable.title")}>
+        <div className="flex min-w-[700px] flex-col lg:min-h-0 lg:flex-1">
         {/* Header row */}
         <div
-          className="grid shrink-0 items-center gap-2 border-b border-border px-6 py-3 text-[10.5px] font-semibold uppercase tracking-wide text-muted-foreground"
+          className="grid min-w-[700px] shrink-0 items-center gap-2 border-b border-border px-6 py-3 text-[10.5px] font-semibold uppercase tracking-wide text-muted-foreground"
           style={{ gridTemplateColumns: "60px 78px 1fr 50px 62px 78px 50px 64px" }}
         >
           <span>
@@ -177,7 +178,7 @@ export function RequestLogTable({
         </div>
 
         {/* Body */}
-        <div className="relative min-h-0 flex-1 overflow-auto">
+        <div className="relative min-h-0 min-w-[700px] flex-1 lg:overflow-y-auto">
           {loading && !requests.length ? (
             <div className="space-y-1 p-4">
               {Array.from({ length: 8 }).map((_, index) => (
@@ -201,12 +202,14 @@ export function RequestLogTable({
                 const st = statusStyle(item.response_status)
 
                 return (
-                  <div
+                  <button
+                    type="button"
                     key={item.request_id}
                     onClick={() => onSelect(item.request_id)}
                     onMouseEnter={() => setHoveredId(item.request_id)}
                     onMouseLeave={() => setHoveredId(null)}
-                    className="grid cursor-pointer items-center gap-2 border-b border-border/50 border-l-[3px] px-6 py-3 text-xs transition-colors"
+                    aria-pressed={isSelected}
+                    className="grid w-full cursor-pointer items-center gap-2 border-b border-border/50 border-l-[3px] px-6 py-3 text-left text-xs transition-colors focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-ring"
                     style={{
                       gridTemplateColumns: "60px 78px 1fr 50px 62px 78px 50px 64px",
                       borderLeftColor: isSelected ? "var(--primary)" : isHovered ? "var(--accent-foreground)" : "transparent",
@@ -267,7 +270,7 @@ export function RequestLogTable({
                         ? `${formatCost(item.response_usage.cost)}${item.response_usage?.estimated ? "*" : ""}`
                         : "—"}
                     </span>
-                  </div>
+                  </button>
                 )
               })}
             </div>
@@ -288,6 +291,7 @@ export function RequestLogTable({
               ) : null}
             </Empty>
           )}
+        </div>
         </div>
       </div>
     )

@@ -93,7 +93,7 @@ export function Pagination({
       </div>
 
       {/* 右侧：翻页控件 */}
-      <div className="flex items-center gap-1">
+      <div className="flex max-w-full flex-wrap items-center gap-1">
         <Button
           variant="ghost"
           size="icon"

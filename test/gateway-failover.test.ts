@@ -50,6 +50,28 @@ describe('gateway failover policy', () => {
     expect(() => normalizeGatewayFailoverPolicy({ customModelFallbacks: [{ model: 'gpt-4o', fallbacks: [] }] })).toThrow('customModelFallbacks');
   });
 
+  it('keeps smart recovery opt-in and preserves advanced settings on partial edits', () => {
+    const base = normalizeGatewayFailoverPolicy({});
+    expect(base.smartFailover).toBe(false);
+    const advanced = normalizeGatewayFailoverPolicy({
+      ...base, smartFailover: true, retryOnStatusCodes: [425], maxTotalAttempts: 4,
+      errorActions: { quota: 'cooldown' },
+      customErrorRules: [{ field: 'code', keyword: '  overloaded  ', statuses: [503, 503], action: 'switch' }],
+    });
+    expect(advanced.customErrorRules[0]).toEqual({ field: 'code', keyword: 'overloaded', statuses: [503], action: 'switch' });
+    expect(normalizeGatewayFailoverPolicy({ retryAttempts: 0 }, advanced)).toEqual({ ...advanced, retryAttempts: 0 });
+    expect(normalizeGatewayFailoverPolicy({ customErrorRules: [] }, advanced).customErrorRules).toEqual([]);
+  });
+
+  it('rejects malformed or unbounded rules before saving', () => {
+    for (const bad of [{ maxTotalAttempts: 0 }, { totalTimeoutMs: 900001 }, { firstProgressTimeoutMs: -1 },
+      { errorActions: { typo: 'switch' } }, { errorActions: { quota: 'ignore' } },
+      { customErrorRules: [{ field: 'code', keyword: '', action: 'retry', statuses: [] }] },
+      { customErrorRules: [{ field: 'message', keyword: 'x', action: 'return', statuses: [600] }] }]) {
+      expect(() => normalizeGatewayFailoverPolicy(bad as never)).toThrow();
+    }
+  });
+
   it('matches timeout, network, explicit status, and 5xx triggers', () => {
     const policy = normalizeGatewayFailoverPolicy({
       retryOnStatusCodes: [408, 429],

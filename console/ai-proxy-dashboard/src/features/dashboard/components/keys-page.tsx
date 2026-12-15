@@ -352,7 +352,7 @@ export function KeysPage({
           ))}
         </div>
       ) : hasKeys ? (
-        <div className="overflow-x-auto">
+        <div className="min-w-0 overflow-x-auto" tabIndex={0} role="region" aria-label={t("nav.keys")}>
           <div className="grid min-w-[860px] grid-cols-[1.5fr_1fr_1.15fr_0.9fr_84px_140px] items-center gap-4 border-b border-border px-2 py-3 text-[10.5px] font-semibold text-muted-foreground">
             <span>{t("keys.nameCol")} / {t("keys.allowedModelsCol")}</span>
             <span>Key</span>
