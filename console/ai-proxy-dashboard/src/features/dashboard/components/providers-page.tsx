@@ -1,3 +1,4 @@
+import { GeekBadge } from "./geek-badge"
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { cn } from "@/lib/utils"
 import {
@@ -861,6 +862,7 @@ export function ProvidersPage({
         {t("providers.accountPoolRetryLabel")}
       </label>
       <InfoHint label={t("providers.accountPoolRetryLabel")} description={t("providers.accountPoolRetryHint")} />
+      <GeekBadge />
     </div>
   )
 

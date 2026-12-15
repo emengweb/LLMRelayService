@@ -1,3 +1,4 @@
+import { GeekBadge } from "./geek-badge"
 import { useMemo } from "react"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { ReliabilityPanel } from "./reliability-panel"
@@ -51,7 +52,7 @@ export function DashboardPage(props: DashboardProps) {
     <Tabs defaultValue="overview" className="min-w-0 flex-1 gap-0">
       <TabsList variant="line" aria-label={en ? 'Monitoring' : '监控视图'} className="h-auto w-full justify-start gap-5 rounded-none border-b px-4 sm:px-7">
         <TabsTrigger className="h-12 flex-none" value="overview">{en ? 'Overview' : '监控概览'}</TabsTrigger>
-        <TabsTrigger className="h-12 flex-none" value="reliability">{en ? 'Channel reliability' : '渠道可靠性'}</TabsTrigger>
+        <TabsTrigger className="h-12 flex-none" value="reliability">{en ? 'Channel reliability' : '渠道可靠性'}<GeekBadge /></TabsTrigger>
       </TabsList>
       <TabsContent value="overview" className="mt-0 flex min-w-0 flex-col"><DashboardOverview {...props} /></TabsContent>
       <TabsContent value="reliability" className="mt-0 min-w-0"><ReliabilityPanel onUnauthorized={props.onUnauthorized} /></TabsContent>

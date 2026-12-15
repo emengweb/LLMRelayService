@@ -12,7 +12,8 @@ import { RouteInfo } from "./route-info"
 
 function useEnglish() { return useTranslation().i18n.language.startsWith("en") }
 
-function CompleteText({ providers, value, change, label }: {
+function CompleteText({ providers, value, change, label, aliases, requestModel }: {
+  aliases?: ModelAlias[]; requestModel?: string
   providers: ProviderInfo[]; value: string; change: (v: string) => void; label: string
 }) {
   const en = useEnglish()
@@ -20,10 +21,10 @@ function CompleteText({ providers, value, change, label }: {
   const onInsert = useRef(change)
   useEffect(() => { onInsert.current = change }, [change])
   useEffect(() => {
-    if (input.current) return attachMenu(input.current, providers, v => onInsert.current(v), en)
-  }, [providers, en])
+    if (input.current) return attachMenu(input.current, providers, v => onInsert.current(v), en, aliases, requestModel)
+  }, [providers, en, aliases, requestModel])
   return <Textarea ref={input} aria-label={label} value={value} onChange={e => change(e.target.value)} spellCheck={false}
-    placeholder={en ? 'channel:model' : '渠道:模型'} className="min-h-28 max-h-[42dvh] resize-y font-mono text-base sm:text-sm" />
+    placeholder={aliases ? (en ? 'Alias or channel:model' : '别名或渠道:模型') : en ? 'channel:model' : '渠道:模型'} className="min-h-28 max-h-[42dvh] resize-y font-mono text-base sm:text-sm" />
 }
 
 export function BatchTargets({ targets, providers, apply }: { targets: Target[]; providers: ProviderInfo[]; apply: (rows: Target[]) => void }) {
@@ -117,7 +118,7 @@ export function InlineFallback({ alias, aliases, targets, providers, text, chang
     </div>
     <p className="text-xs leading-relaxed text-muted-foreground">{en ? 'Route targets already run first. Add only other models or aliases here.' : '路由中的备用目标会先尝试。这里只需填写其他模型或别名。'}</p>
     {expanded && <>
-      <CompleteText providers={providers} value={text} change={change} label={title}/>
+      <CompleteText providers={providers} aliases={aliases} requestModel={alias} value={text} change={change} label={title}/>
       <div className="flex flex-wrap items-center justify-between gap-2">
         <DropdownMenu><DropdownMenuTrigger asChild><Button variant="outline" size="xs">{en?'Reference alias':'引用其他路由'}</Button></DropdownMenuTrigger>
           <DropdownMenuContent align="start" className="max-h-64 overflow-auto">

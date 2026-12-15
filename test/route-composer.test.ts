@@ -22,7 +22,38 @@ test('text editing supports colons, validates every row and keeps stable order',
   expect(moveTarget(result.targets,1,0)).toEqual([second,first]);
   expect(result.targets[0]).toEqual(first);
   expect(parseTargetText('north:demo:v1\nid-0:demo:v1\neast:bad\nunknown',providers,false).problems).toHaveLength(3);
-  expect(complete('north:de\nkeep',8,providers).pick('demo:v1')[0]).toBe('north:demo:v1\nkeep');
+  const models = complete('north:de\nkeep',8,providers)
+  expect(models.pick(models.items[0]!)[0]).toBe('north:demo:v1\nkeep');
+});
+
+test('alias presets insert a reference without expanding targets or overwriting other entries', () => {
+  const presets = [{ ...aliases[1]!, targets: [first, second] }, aliases[0]!];
+  const menu = complete('north:demo:v1\nBAC', 17, providers, presets, 'fast');
+  expect(menu.items).toEqual([{ kind: 'alias', value: 'backup', detail: 'north:demo:v1 +1' }]);
+  const [text, caret] = menu.pick(menu.items[0]!);
+  expect(text).toBe('north:demo:v1\nbackup\n');
+  expect(caret).toBe(text.length);
+  const middle = complete('first,baOLD,last', 8, providers, presets);
+  expect(middle.pick(middle.items[0]!)).toEqual(['first,backup,last', 13]);
+});
+
+test('alias presets exclude self, duplicates, disabled aliases and unreachable targets', () => {
+  const presets = [...aliases, { ...aliases[0]!, alias: 'off', enabled: false },
+    { ...aliases[0]!, alias: 'missing', targets: [{ ...first, provider: 'gone' }] }];
+  const menu = complete('backup\n', 7, providers, presets, ' fast ');
+  expect(menu.items.map(x => x.kind)).toEqual(['channel', 'channel', 'channel']);
+  expect(complete('', 0, providers).items.every(x => x.kind === 'channel')).toBe(true);
+});
+
+test('alias and channel with the same name keep separate insertion actions', () => {
+  const presets = [{ ...aliases[0]!, alias: 'north' }];
+  const menu = complete('north', 5, providers, presets);
+  expect(menu.items.map(x => x.kind)).toEqual(['alias', 'channel']);
+  expect(menu.pick(menu.items[0]!)).toEqual(['north\n', 6]);
+  expect(menu.pick(menu.items[1]!)).toEqual(['north:', 6]);
+  const models = complete('north:demo:', 11, providers, presets);
+  expect(models.items).toEqual([{ kind: 'model', value: 'demo:v1' }]);
+  expect(models.pick(models.items[0]!)[0]).toBe('north:demo:v1\n');
 });
 
 test('exact matches are ordered, normalized, and separate from similar suggestions', () => {

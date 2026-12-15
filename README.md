@@ -306,6 +306,8 @@ docker run -d \
 |:---:|:---:|:---:|
 | ![路由配置](docs/screenshots/lrs-routing.png) | ![模型目录](docs/screenshots/lrs-models.png) | ![请求日志](docs/screenshots/lrs-logs.png) |
 
+[路由、别名快捷输入与账号池设置](docs/routing.md) · [渠道可靠性排查指南](docs/reliability.md)
+
 ### 渠道可靠性
 
 在「监控 → 渠道可靠性」查看最近 24 小时有请求的渠道和模型。可按时间、渠道、模型、结果和错误类型筛选；点击状态色块查看对应渠道和时段，点击排行或错误类型继续缩小范围。空白色块表示无样本，不代表正常。成功率为所选样本中成功数占比；仅筛失败时不能据此判断整体可用性。平均耗时、P95 和首 Token 时间（TTFT）只计算有效的成功样本，499 不计。

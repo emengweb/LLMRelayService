@@ -1,3 +1,4 @@
+import { GeekBadge } from "./geek-badge"
 import React, { useCallback, useEffect, useMemo, useState } from "react"
 import { ArrowRight, GitFork, Loader2, MapIcon, Plus, RefreshCw, RotateCcw, Save, Trash2, TriangleAlert, X } from "lucide-react"
 import { useTranslation } from "react-i18next"
@@ -699,6 +700,7 @@ function GlobalFailoverEditor({
 }
 
 function CustomFallbackEditor({
+  aliases,
   providers,
   index,
   rule,
@@ -709,6 +711,7 @@ function CustomFallbackEditor({
   failoverError,
   failoverFeedback,
 }: {
+  aliases: ModelAlias[]
   providers: ProviderInfo[]
   index: number
   rule: { model: string; fallbacksText: string } | undefined
@@ -724,8 +727,8 @@ function CustomFallbackEditor({
   const textarea = React.useRef<HTMLTextAreaElement>(null)
   const insert = React.useEffectEvent((fallbacksText: string) => updateCustomFallbackRule(index, { fallbacksText }))
   useEffect(() => {
-    if (textarea.current) return attachMenu(textarea.current, providers, (value) => insert(value), english)
-  }, [providers, index, english])
+    if (textarea.current) return attachMenu(textarea.current, providers, (value) => insert(value), english, aliases, rule?.model)
+  }, [providers, aliases, index, english, rule?.model])
   if (!rule) return null
   return (
     <>
@@ -1211,6 +1214,7 @@ export function RoutesPage({
                 {label}
               </TabsTrigger>
               <RouteInfo topic={value} label={label} />
+              {value === "map" && <span className="hidden sm:inline-flex"><GeekBadge /></span>}
               </div>
             ))}
           </TabsList>
@@ -1378,6 +1382,7 @@ export function RoutesPage({
                   <>
 
                   <CustomFallbackEditor
+                    aliases={aliases ?? []}
                     providers={providers}
                     key={selectedRuleIndex}
                     index={selectedRuleIndex}
@@ -1402,7 +1407,7 @@ export function RoutesPage({
         <TabsContent value="map" className="mt-0 min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-2.5 border-b border-border px-5 py-3">
             <MapIcon className="h-4 w-4 text-muted-foreground" />
-            <span className="text-[13px] font-semibold">{t("routes.routeMapTitle")}</span>
+            <span className="text-[13px] font-semibold">{t("routes.routeMapTitle")}</span><span className="inline-flex sm:hidden"><GeekBadge /></span>
             <span className="text-[13px] text-muted-foreground">—</span>
             <span className="text-[13px] text-muted-foreground">{t("routes.routeMapDesc")}</span>
           </div>

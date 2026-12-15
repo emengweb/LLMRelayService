@@ -1,7 +1,8 @@
 import { useId, useRef, useState } from "react"
-import { Plus, Terminal, Trash2 } from "lucide-react"
+import { Plus, Trash2 } from "lucide-react"
 import { useTranslation } from "react-i18next"
 
+import { GeekBadge } from "./geek-badge"
 import { InfoHint } from "./route-info"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -561,10 +562,7 @@ export function RelaySettings({
                     : "Keeps your route order. Upstream errors and early stream failures guide retries, switching and cooldowns. Quota or rate limits normally cool down this channel/model. For pools like Sub2API, enable Account pool retry separately on the channel. Committed output is not replayed."
                 }
               />
-              <span className="inline-flex items-center gap-1 rounded-md border border-primary/20 bg-primary/10 px-1.5 py-0.5 font-mono text-[10px] leading-none font-semibold text-primary">
-                <Terminal className="size-3" aria-hidden />
-                Geek
-              </span>
+              <GeekBadge />
             </div>
             <p className="text-xs text-muted-foreground">{text.smartHelp}</p>
           </div>

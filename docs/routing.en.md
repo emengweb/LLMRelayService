@@ -60,6 +60,15 @@ fallback targets: mini, backup:gpt-4o-mini
 
 Here `fast` and `mini` are both virtual model names; each can be bound to a real upstream model and can have its own independent model-level fallback configuration.
 
+### Insert an alias from the suggestion menu
+
+Focus the fallback targets field in a per-model rule under Routes → Failover or expand the custom fallback section in a route editor. Both use saved routes and channels.
+
+- Type `mi` to find `mini`. An **Alias** row previews the first enabled target; `+2` means two more enabled targets. Selecting it inserts only `mini`, not a colon or a copy of its targets. Later route edits apply to the reference. The referenced alias's own fallback rules do not run recursively.
+- A **Channel** row inserts `channel:` and switches to that channel's models. Labels distinguish identical channel and alias names. Route bulk edit still accepts concrete `channel:model` targets only.
+- Tap a row or use ↑ / ↓ and Enter. Esc dismisses the menu; Ctrl + Space reopens it. Only the entry at the caret is replaced. Keep other lines or comma-separated entries and save the rule explicitly.
+- The menu omits the current request alias, already listed aliases, disabled aliases and those without enabled channels. The preview is not a probe. Protocol, cooldown and budgets still apply at request time.
+
 ## Retry and fallback order
 
 Try the primary target, then the remaining alias targets, custom targets and global candidates. Each channel and resolved model pair is queued once. A retry stays on the current channel; only an actual switch consumes the fallback budget. Explicit channel paths never switch. Disabling global candidates does not disable alias backups or custom rules. Turning off failover stops both retries and switches.
@@ -71,6 +80,28 @@ Save the route first, then save additional fallback targets separately. Review r
 Smart recovery is opt-in. Defaults: eight attempts including the first, 45 seconds to first SSE progress and 120 seconds total before handoff. Set either timeout to zero to disable it. Enabled triggers and the first matching custom error rule determine whether to return, retry, switch or cool down and switch. Cooldowns honor `Retry-After`; retries are serialized per channel and model in each process (16 waiters). Avoid retries for non-idempotent requests.
 
 Inspection is bounded to small JSON error envelopes (16 KiB, 150 ms) and SSE prefixes (64 KiB). Unknown formats and responses exceeding the inspection window pass through. Never replay a committed stream or a tool call. Cancellation stops retries. A pre-commit deadline returns 504; unavailable cooling candidates may yield 503 with `Retry-After`.
+
+### Default smart failover action
+
+Enable recovery and smart failover under Routes → Failover → Global fallback. The common default starts at **Inherit system policy**. Choose return, retry, switch or cool down and switch to change it. The 11 categories follow this common setting unless assigned a specific action or **Inherit system policy** to bypass the common setting. Save the global policy. A `Geek` badge does not indicate that a feature is enabled.
+
+For example, a common default of Retry with authentication errors set to Inherit system policy still switches immediately on authentication errors. Trigger switches and matching custom rules take precedence. Regular retries obey `retryAttempts`; zero means none. A common default does not make ordinary invalid client requests retryable.
+
+### Account pool retry vs smart failover
+
+| Scenario | Recommendation |
+|---|---|
+| All channels should retry quota or rate limits | Leave pool retry off. Enable smart failover, set only Quota exhausted and HTTP 429 to Retry, and allow one regular retry. |
+| Only some channels use a multi-account upstream such as Sub2API | Keep system defaults. Enable pool retry on those channels only. |
+| The upstream already rotates accounts internally, or limits apply to the entire channel | Leave pool retry off to avoid wasted requests and delays. |
+
+Open Channels, select an existing channel or create one, check **Account pool retry** below the upstream URL and save. `accountPoolRetry` defaults to `false`. The recovery master switch must be on, but smart mode is optional. Keep the HTTP 429 trigger enabled for rate limits.
+
+An eligible initial quota or rate limit error allows one more request on **the same channel and model**. Only the upstream can choose a different account. This can happen even when `retryAttempts=0`, but it does not stack with a previous regular retry. Retry-After, total attempts and time limits still apply. Cancellation, committed output, a return decision or a disabled corresponding trigger prevent replay.
+
+Pool retry runs before switching or cooling down. A repeated quota or rate limit error cools the channel/model and tries a backup if available and within budget. A different second error follows its policy without more regular retries on the same route. Leave pool retry off if you require strict per-category actions.
+
+For example, a 429 on A followed by success gives `A → A`. A second 429 with a usable backup B gives `A → A → B`. Inspect Upstream attempts in [Channel reliability](reliability.en.md) rather than final requests alone.
 
 ## Authentication
 

@@ -46,27 +46,53 @@ export function issues(value: string, channels: Channel[] = [], english = false)
   return [parts.length !== new Set(parts).size && (english ? 'Duplicate entries' : '有重复项'), parts.some(s => s.includes(':') && !splitTarget(s)) && (english ? 'Empty channel or model' : '渠道或模型为空')].filter(Boolean).join(' · ')
 }
 
-export function complete(value: string, pos: number, channels: Channel[]) {
+type AliasPreset = Target & { alias: string; enabled: boolean; targets?: Target[] }
+type Suggestion = { kind: 'alias' | 'channel' | 'model'; value: string; detail?: string }
+
+export function complete(value: string, pos: number, channels: Channel[], aliases: AliasPreset[] = [], requestModel = '') {
   const left = value.slice(0, pos)
   const start = Math.max(left.lastIndexOf('\n'), left.lastIndexOf(',')) + 1
   const tail = value.slice(pos).search(/[,\n]/)
   const end = tail < 0 ? value.length : pos + tail
   const token = left.slice(start)
   const colon = token.indexOf(':')
-  const ref = token.slice(0, colon).trim()
-  const channel = findProvider(channels, ref)?.channelName ?? ref
   const query = token.slice(colon + 1).trim().toLowerCase()
-  const active = channels.filter(c => c.enabled)
-  const options = colon < 0 ? active.map(c => c.channelName) : active.find(c => c.channelName === channel)?.models.map(m => m.model) ?? []
-  const items = [...new Set(options)].filter(x => x.toLowerCase().includes(query))
-    .sort((a,b) => Number(b.toLowerCase().startsWith(query)) - Number(a.toLowerCase().startsWith(query)))
-  const used = new Set(tokens(value.slice(0,start) + value.slice(end)).map(v => displayTarget(v, channels)))
-  function pick(item: string): [string, number] {
-    const prefix = left.slice(0,start) + (colon < 0 ? item + ':' : channel + ':' + item)
-    const suffix = value.slice(end)
-    return [prefix + (colon >= 0 && !suffix ? '\n' : suffix), prefix.length + Number(colon >= 0)]
+  const used = new Set(tokens(value.slice(0, start) + value.slice(end)).map(v => displayTarget(v, channels)))
+  const items: Suggestion[] = []
+  const channel = colon < 0 ? undefined : findProvider(channels, token.slice(0, colon).trim())
+  if (colon >= 0) {
+    if (channel?.enabled) {
+      for (const model of new Set(channel.models.map(m => m.model))) items.push({ kind: 'model', value: model })
+    }
+  } else {
+    for (const alias of aliases) {
+      if (!alias.enabled || alias.alias === requestModel.trim() || used.has(alias.alias)) continue
+      if (!alias.alias.toLowerCase().includes(query)) continue
+      const targets = getAliasTargets(alias).flatMap(target => {
+        const provider = findProvider(channels, target.provider)
+        return provider?.enabled ? [`${provider.channelName}:${target.model}`] : []
+      })
+      if (!targets.length) continue
+      items.push({ kind: 'alias', value: alias.alias, detail: targets[0] + (targets.length > 1 ? ` +${targets.length - 1}` : '') })
+    }
+    for (const c of channels) if (c.enabled) items.push({ kind: 'channel', value: c.channelName })
   }
-  return { items, pick, used, channel: colon < 0 ? null : channel }
+  const score = (item: Suggestion) => {
+    const text = item.value.toLowerCase()
+    return text === query ? 0 : text.startsWith(query) ? 1 : 2
+  }
+  const matches = items.filter(item => item.value.toLowerCase().includes(query)).sort((a,b) => score(a) - score(b))
+  // Keep both entry points visible even when there are many aliases.
+  if (!query && colon < 0 && matches[3]?.kind === 'alias') {
+    const firstChannel = matches.findIndex(item => item.kind === 'channel')
+    if (firstChannel > 3) matches.splice(3, 0, ...matches.splice(firstChannel, 3))
+  }
+  function pick(item: Suggestion): [string, number] {
+    const prefix = value.slice(0, start) + (item.kind === 'model' ? `${channel?.channelName}:` : '') + item.value
+    if (item.kind === 'channel') return [prefix + ':' + value.slice(end), prefix.length + 1]
+    return [prefix + (value.slice(end) || '\n'), prefix.length + 1]
+  }
+  return { items: matches, pick, used, channel: channel?.channelName }
 }
 
 // Mirror wrapping and scrolling without touching the textarea selection.
@@ -86,7 +112,7 @@ function caret(el: HTMLTextAreaElement) {
   return { x:box.left + point.left - el.scrollLeft, y:box.top + point.top - el.scrollTop, height:point.height }
 }
 
-export function attachMenu(el: HTMLTextAreaElement, channels: Channel[], change: (s:string)=>void, english = false) {
+export function attachMenu(el: HTMLTextAreaElement, channels: Channel[], change: (s:string)=>void, english = false, aliases: AliasPreset[] = [], requestModel = '') {
   const menu = document.createElement('div')
   menu.setAttribute('role','listbox')
   menu.style.cssText = 'position:fixed;z-index:2147483646;width:min(340px,95vw);max-height:min(260px,40vh);overflow:auto;border:1px solid #8995a655;border-radius:10px;box-shadow:0 10px 30px #0003;padding:5px;background:var(--popover, Canvas);color:var(--popover-foreground, CanvasText);font:13px/1.5 system-ui'
@@ -109,14 +135,14 @@ export function attachMenu(el: HTMLTextAreaElement, channels: Channel[], change:
   function highlight() {
     Array.from(menu.children).forEach((child,i) => {
       child.setAttribute('aria-selected',String(i===index))
-      ;(child as HTMLElement).style.background = i===index ? '#3888e533' : 'transparent'
+      ;(child as HTMLElement).style.background = i===index ? 'var(--accent)' : 'transparent'
     })
     menu.children[index]?.scrollIntoView({block:'nearest'})
   }
   function show() {
     close()
     if (composing || document.activeElement !== el || el.selectionStart !== el.selectionEnd) return
-    const {items,pick,channel,used} = complete(el.value,el.selectionStart,channels)
+    const {items,pick,channel,used} = complete(el.value,el.selectionStart,channels,aliases,requestModel)
     if (!items.length) return
     index = 0
     menu.replaceChildren()
@@ -124,7 +150,17 @@ export function attachMenu(el: HTMLTextAreaElement, channels: Channel[], change:
       const row = menu.appendChild(document.createElement('div'))
       row.setAttribute('role','option')
       row.style.cssText = 'cursor:pointer;padding:9px;border-radius:5px;overflow-wrap:anywhere;touch-action:pan-y'
-      row.textContent = item + (channel && used.has(channel+':'+item) ? (english ? '  ✓ Selected' : '  ✓ 已选') : '')
+      const tag = row.appendChild(document.createElement('span'))
+      tag.className = item.kind === 'alias' ? 'mr-2 rounded bg-primary/10 px-1.5 py-0.5 text-xs text-primary' : 'mr-2 text-xs text-muted-foreground'
+      tag.textContent = item.kind === 'alias' ? (english ? 'Alias' : '别名')
+        : item.kind === 'channel' ? (english ? 'Channel' : '渠道') : (english ? 'Model' : '模型')
+      row.append(item.value)
+      if (item.kind === 'model' && used.has(`${channel}:${item.value}`)) row.append(english ? '  ✓ Selected' : '  ✓ 已选')
+      if (item.detail) {
+        const hint = row.appendChild(document.createElement('div'))
+        hint.className = 'mt-0.5 truncate text-xs text-muted-foreground'
+        hint.textContent = item.detail
+      }
       row.onmousedown = e => e.preventDefault()
       row.onclick = () => {
         const [next,pos] = pick(item)
@@ -134,7 +170,7 @@ export function attachMenu(el: HTMLTextAreaElement, channels: Channel[], change:
           if (el.value !== next || document.activeElement !== el) return
           el.setSelectionRange(pos,pos)
           if (pos === next.length) el.scrollTop = el.scrollHeight
-          if (channel === null || !next.slice(pos).split(/[,\n]/)[0]) show()
+          if (item.kind === 'channel' || !next.slice(pos).split(/[,\n]/)[0]) show()
         })
       }
     }
