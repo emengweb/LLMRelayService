@@ -255,7 +255,8 @@ export function isImageRequestPath(pathname: string, targetUrl?: string): boolea
   return candidates.some((candidate) => {
     const normalized = candidate.toLowerCase();
     return (
-      normalized.includes('/images/generations')
+      normalized.endsWith(':generatecontent')
+      || normalized.includes('/images/generations')
       || normalized.includes('/images/edits')
       || normalized.includes('/images/variations')
     );

@@ -1,3 +1,4 @@
+import { isMediaEndpoint, MediaObservation } from './image-relay';
 import { saveConsoleResponse, type ResponseTimingSnapshotForConsole } from './console-store';
 import { trackPendingConsoleLogTask, waitForPendingConsoleLogTasks, waitForPendingConsoleRequestWrite } from './console-log-tasks';
 import { parseUsageForProvider, getProviderAdapter, type UpstreamType, type UsageData } from './providers';
@@ -228,6 +229,7 @@ function createObservationCollector(
   createdAtPerf: number,
   upstreamType: UpstreamType,
   contentType: string | null | undefined,
+  media = false,
 ): {
   observationPromise: Promise<ResponseObservation>;
   observeChunkSafely: (chunk: Uint8Array) => void;
@@ -242,6 +244,7 @@ function createObservationCollector(
   const decoder = new TextDecoder();
   const observationTimeoutMs = isEventStream ? (streamingLimits?.maxDurationMs ?? DEFAULT_RESPONSE_STREAM_LOG_MAX_DURATION_MS) : null;
 
+  const mediaLog = media ? new MediaObservation() : undefined;
   const chunks: Uint8Array[] = [];
   let totalBytes = 0;
   let firstChunkAt: number | null = null;
@@ -331,14 +334,14 @@ function createObservationCollector(
       }
     }
 
-    const merged = new Uint8Array(totalBytes);
+    const merged = new Uint8Array(mediaLog ? 0 : totalBytes);
     let offset = 0;
     for (const chunk of chunks) {
       merged.set(chunk, offset);
       offset += chunk.byteLength;
     }
 
-    const rawPayload = utf8Decoder.decode(merged);
+    const rawPayload = mediaLog?.summary() ?? utf8Decoder.decode(merged);
     const timing: ResponseTimingSnapshotForConsole = {
       response_body_bytes: totalBytes,
       first_chunk_at: firstChunkAt,
@@ -380,6 +383,12 @@ function createObservationCollector(
     if (observationStopped) return;
     const now = getObservedAt();
 
+    if (mediaLog) {
+      if (chunk.byteLength && firstChunkAt == null) firstChunkAt = now;
+      totalBytes += chunk.byteLength;
+      mediaLog.append(chunk);
+      return;
+    }
     let observedChunk = chunk;
     if (streamingLimits && totalBytes + chunk.byteLength > streamingLimits.maxBytes) {
       const remainingBytes = streamingLimits.maxBytes - totalBytes;
@@ -452,9 +461,10 @@ function createObservingPassthrough(
   createdAtPerf: number,
   upstreamType: UpstreamType,
   contentType: string | null | undefined,
+  media = false,
 ): { stream: ReadableStream<Uint8Array>; observationPromise: Promise<ResponseObservation> } {
   const sourceReader = sourceBody.getReader();
-  const collector = createObservationCollector(createdAt, createdAtPerf, upstreamType, contentType);
+  const collector = createObservationCollector(createdAt, createdAtPerf, upstreamType, contentType, media);
 
   const stream = new ReadableStream<Uint8Array>({
     async pull(controller) {
@@ -570,8 +580,9 @@ function queueObservedResponseLog(
   const task = Promise.resolve()
     .then(async () => {
       const { rawPayload, timing, payloadTruncated, truncationReason, observeMs } = observation;
+      const media = isMediaEndpoint(path);
       const payloadForLog = truncatePayloadForLog(rawPayload);
-      const usage = applyEstimatedTokenUsageFallback(
+      const usage = media ? parseUsageForProvider(rawPayload, upstreamType) : applyEstimatedTokenUsageFallback(
         parseUsageForProvider(rawPayload, upstreamType),
         requestBody,
         rawPayload,
@@ -739,7 +750,8 @@ export function finalizeProxyResponse(options: FinalizeProxyResponseOptions): Re
     });
   }
 
-  if (!isEventStream) {
+  const media = isMediaEndpoint(path);
+  if (!isEventStream && !media) {
     const responseWithGuardedBody = new Response(guardedBody, {
       status: transformedResponse.status,
       statusText: transformedResponse.statusText,
@@ -764,7 +776,7 @@ export function finalizeProxyResponse(options: FinalizeProxyResponseOptions): Re
     return responseWithGuardedBody;
   }
 
-  // SSE responses stay on the client-driven read cadence so logging never owns
+  // SSE and image responses stay on the client-driven read cadence so logging never owns
   // the upstream lifecycle for long-lived streams.
   const { stream: observedBody, observationPromise } = createObservingPassthrough(
     guardedBody,
@@ -772,6 +784,7 @@ export function finalizeProxyResponse(options: FinalizeProxyResponseOptions): Re
     createdAtPerf,
     upstreamType,
     contentType,
+    media,
   );
   logResponseObservationAsync(observationPromise, transformedResponse, requestId, path, createdAt, createdAtPerf, upstreamType, truncatePayloadForLog, requestBody);
 

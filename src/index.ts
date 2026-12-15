@@ -1,3 +1,4 @@
+import { isMediaEndpoint, mediaHeaders, nativeContentModel, uploadBody } from './image-relay';
 /**
  * LLM Gateway - Bun + Hono
  * 统一域名，按路径前缀透传到不同 AI 后端
@@ -187,7 +188,7 @@ function summarizeHeadersForLog(headers: Headers): ForwardHeadersSummary {
 }
 
 function captureOriginalHeaders(headers: Headers): Record<string, string> {
-  const sensitiveKeys = new Set(['authorization', 'x-api-key', 'cookie']);
+  const sensitiveKeys = new Set(['authorization', 'x-api-key', 'x-goog-api-key', 'cookie']);
   const result: Record<string, string> = {};
   headers.forEach((value, key) => {
     result[key] = sensitiveKeys.has(key.toLowerCase()) ? `[redacted, length=${value.length}]` : value;
@@ -363,7 +364,13 @@ async function handleProxyRequest(c: any): Promise<Response> {
   await ensureProviderConfigsLoaded();
   addPerfPhase(requestPerfPhases, 'ensure_provider_configs_ms', elapsedPerfMs(configStart));
   const url = new URL(c.req.url);
+  const nativeModel = nativeContentModel(url.pathname);
+  const media = isMediaEndpoint(url.pathname);
+  if (nativeModel && c.req.method !== 'POST') return c.json({error:'generateContent requires POST'},405);
+  if (media && url.searchParams.has('key')) return c.json({ error: 'Pass the gateway key in a header, not the URL' }, 400);
   const upstreamSearch = buildUpstreamSearch(url);
+  let upload: FormData | undefined;
+  let nativeBody: string | undefined;
   const requestId = crypto.randomUUID().slice(0, 8);
   const requestCreatedPerfAt = nowPerfMs();
   const requestCreatedAt = Date.now();
@@ -392,9 +399,24 @@ async function handleProxyRequest(c: any): Promise<Response> {
   if (c.req.method === 'POST') {
     const readBodyStart = nowPerfMs();
     try {
-      const requestBodyText = await c.req.raw.clone().text();
+      let requestBodyText: string;
+      if (media && !nativeModel && c.req.raw.headers.get('content-type')?.toLowerCase().startsWith('multipart/form-data')) {
+        upload = await (c.req.raw as Request).clone().formData();
+        const model = upload.get('model');
+        if (typeof model !== 'string' || !model.trim() || upload.getAll('model').length !== 1) {
+          return c.json({ error: 'Provide exactly one model field' }, 400);
+        }
+        requestBodyText = JSON.stringify({model: model.trim()});
+      } else if (nativeModel) {
+        nativeBody = await (c.req.raw as Request).clone().text();
+        const parsed = JSON.parse(nativeBody);
+        if (!Array.isArray(parsed?.contents) || parsed.model != null) return c.json({ error: 'Invalid generateContent body' }, 400);
+        requestBodyText = JSON.stringify({model: nativeModel});
+      } else {
+        requestBodyText = await c.req.raw.clone().text();
+      }
       rawPayloadForLog = requestBodyText;
-      originalPayloadForStore = requestBodyText;
+      originalPayloadForStore = media ? JSON.stringify({ model: extractModelFromRequestBody(requestBodyText), media_omitted: true }) : requestBodyText;
       const payloadForLog = truncatePayloadForLog(requestBodyText);
       const logOriginalPayloadStart = nowPerfMs();
       console.log('[REQ_PAYLOAD_ORIG]', {
@@ -408,6 +430,7 @@ async function handleProxyRequest(c: any): Promise<Response> {
       });
       addPerfPhase(requestPerfPhases, 'log_req_payload_orig_ms', elapsedPerfMs(logOriginalPayloadStart));
     } catch (e) {
+      if (media) return c.json({error:'Invalid image request body'},400);
       console.warn('[REQ_PAYLOAD_READ_ERR]', { request_id: requestId, path: url.pathname + url.search, error: e });
     }
     addPerfPhase(requestPerfPhases, 'read_body_ms', elapsedPerfMs(readBodyStart));
@@ -416,7 +439,8 @@ async function handleProxyRequest(c: any): Promise<Response> {
   const routeLookupStart = nowPerfMs();
   // 检测 /openai/* 和 /anthropic/* 类型强制前缀
   const typeForced = parseTypeForcedPrefix(url.pathname);
-  const lookupPathname = typeForced?.strippedPath ?? url.pathname;
+  const incomingPath = typeForced?.strippedPath ?? url.pathname;
+  const lookupPathname = nativeModel ? incomingPath.replace('/v1beta/models/', '/v1/models/') : incomingPath;
   const requestedModel = extractModelFromRequestBody(rawPayloadForLog) ?? '';
   const explicitRoute = resolveRoute(lookupPathname, upstreamSearch);
   const routeCandidates = explicitRoute
@@ -436,7 +460,7 @@ async function handleProxyRequest(c: any): Promise<Response> {
 
   if (rawPayloadForLog != null) {
     const summarizeOriginalStart = nowPerfMs();
-    const payloadSummary = summarizePayloadForProvider(rawPayloadForLog, initialRoute.type);
+    const payloadSummary = summarizePayloadForProvider(originalPayloadForStore ?? rawPayloadForLog, initialRoute.type);
     originalSummaryForLog = payloadSummary;
     if (payloadSummary?.model) originalRequestModel = payloadSummary.model;
     addPerfPhase(requestPerfPhases, 'summarize_original_ms', elapsedPerfMs(summarizeOriginalStart));
@@ -452,7 +476,11 @@ async function handleProxyRequest(c: any): Promise<Response> {
   }
 
   const authStart = nowPerfMs();
-  const gatewayAuth = await authenticateGateway(c.req.raw.headers, initialRoute.type);
+  const clientHeaders = new Headers(c.req.raw.headers);
+  if (nativeModel && clientHeaders.has('x-goog-api-key') && !clientHeaders.has('x-api-key')) {
+    clientHeaders.set('x-api-key', clientHeaders.get('x-goog-api-key')!);
+  }
+  const gatewayAuth = await authenticateGateway(clientHeaders, initialRoute.type);
   addPerfPhase(requestPerfPhases, 'auth_ms', elapsedPerfMs(authStart));
   if (!gatewayAuth.ok) {
     applyCorsHeaders(gatewayAuth.response.headers);
@@ -535,9 +563,10 @@ async function handleProxyRequest(c: any): Promise<Response> {
     const virtualRouteFallbackCandidates = initialRoute.virtualModel ? routeCandidates.slice(1) : [];
     const customFallbackModels = getCustomModelFallbackModels(failoverPolicy, requestedModel);
     const customRoutes = resolveRoutesForFallbackModels(lookupPathname, upstreamSearch, customFallbackModels, typeForced?.type);
-    const sitePolicyRoutes = failoverPolicy.modelFallbackMode === 'any_model'
+    // Images cannot be replayed against arbitrary text models. Keep explicit backups.
+    const sitePolicyRoutes = failoverPolicy.modelFallbackMode === 'any_model' && !media
       ? resolveRoutesForAnyModelFallback(lookupPathname, upstreamSearch, typeForced?.type)
-      : failoverPolicy.modelFallbackMode === 'same_model'
+      : failoverPolicy.modelFallbackMode !== 'disabled'
         ? routeCandidates
         : [];
     return orderFallbackRoutes(initialRoute, virtualRouteFallbackCandidates, customRoutes, sitePolicyRoutes, routeKey);
@@ -627,7 +656,7 @@ async function handleProxyRequest(c: any): Promise<Response> {
       : DEFAULT_OPENAI_RESPONSES_MODE;
     const adaptResponsesToChatCompletions = isOpenAiResponsesRequest && responsesMode === 'chat_compat';
     const responsesDisabled = isOpenAiResponsesRequest && responsesMode === 'disabled';
-    const upstreamTargetUrl = adaptResponsesToChatCompletions
+    let upstreamTargetUrl = adaptResponsesToChatCompletions
       ? rewriteResponsesTargetUrlToChatCompletions(route.targetUrl)
       : route.targetUrl;
 
@@ -637,6 +666,7 @@ async function handleProxyRequest(c: any): Promise<Response> {
       route.type,
       route.auth,
     );
+    if (media) mediaHeaders(forwardHeaders, route, !!nativeModel);
     addPerfPhase(requestPerfPhases, 'build_forward_headers_ms', elapsedPerfMs(buildHeadersStart));
 
     const summarizeHeadersStart = nowPerfMs();
@@ -668,7 +698,16 @@ async function handleProxyRequest(c: any): Promise<Response> {
       };
     }
 
-    if (c.req.method === 'POST' && rawPayloadForLog != null) {
+    if (nativeModel || upload) {
+      requestModel = route.resolvedModel ?? requestedModel;
+      if (nativeModel) {
+        upstreamTargetUrl = route.targetUrl.replace(`/models/${nativeModel}:generateContent`, () => `/models/${encodeURIComponent(requestModel)}:generateContent`);
+        body = nativeBody;
+      } else if (upload) {
+        forwardHeaders.delete('content-type');
+        body = uploadBody(upload, requestModel);
+      }
+    } else if (c.req.method === 'POST' && rawPayloadForLog != null) {
       const prepareStart = nowPerfMs();
       const prepared = prepareRequestForProvider({
         upstreamType: route.type,
@@ -722,7 +761,7 @@ async function handleProxyRequest(c: any): Promise<Response> {
     }
 
     if (c.req.method === 'POST') {
-      forwardedPayload = typeof body === 'string' ? body : rawPayloadForLog;
+      forwardedPayload = media ? JSON.stringify({model: requestModel, media_omitted: true}) : typeof body === 'string' ? body : rawPayloadForLog;
       if (forwardedPayload != null) {
         forwardedPayloadForStore = forwardedPayload;
         lastForwardedPayloadChars = forwardedPayload.length;
@@ -880,7 +919,7 @@ async function handleProxyRequest(c: any): Promise<Response> {
       truncatePayloadForLog,
       requestBody: (isLocal ? rawPayloadForLog : attempt.forwardedPayload) ?? undefined,
       bodyIdleTimeoutMs: fromUpstream ? timeoutSettings.responseIdleTimeoutMs : undefined,
-      rewriteModel: fromUpstream ? buildModelRewriteForRoute(route) : undefined,
+      rewriteModel: fromUpstream && !media ? buildModelRewriteForRoute(route) : undefined,
     });
     addPerfPhase(requestPerfPhases, 'finalize_response_ms', elapsedPerfMs(finalizeStart));
     if (fromUpstream) {
