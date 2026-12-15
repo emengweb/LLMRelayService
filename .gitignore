@@ -187,3 +187,10 @@ scripts/
 # Local agent / hook config (not for distribution)
 .claude/
 .github/hooks/
+/.tasks/
+/.workskill/
+/.memory/
+/.gstack/
+/CUSTOM.md
+/.vendor/workskill/browser-lifecycle-runtime/
+.codegraph/
