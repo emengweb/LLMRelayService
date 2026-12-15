@@ -90,6 +90,12 @@ export function attachMenu(el: HTMLTextAreaElement, channels: Channel[], change:
   const menu = document.createElement('div')
   menu.setAttribute('role','listbox')
   menu.style.cssText = 'position:fixed;z-index:2147483646;width:min(340px,95vw);max-height:min(260px,40vh);overflow:auto;border:1px solid #8995a655;border-radius:10px;box-shadow:0 10px 30px #0003;padding:5px;background:var(--popover, Canvas);color:var(--popover-foreground, CanvasText);font:13px/1.5 system-ui'
+  const dialog = el.closest<HTMLElement>('[role="dialog"]')
+  if (dialog && typeof menu.showPopover === 'function') {
+    // Stay inside the modal for pointer events, but use the top layer for viewport positioning.
+    menu.popover = 'manual'
+    Object.assign(menu.style, { margin: '0', inset: 'auto', pointerEvents: 'auto' })
+  }
   let index = 0, composing = false
   const close = () => menu.remove()
   function position() {
@@ -117,7 +123,7 @@ export function attachMenu(el: HTMLTextAreaElement, channels: Channel[], change:
     for (const item of items) {
       const row = menu.appendChild(document.createElement('div'))
       row.setAttribute('role','option')
-      row.style.cssText = 'cursor:pointer;padding:6px 9px;border-radius:5px;overflow-wrap:anywhere'
+      row.style.cssText = 'cursor:pointer;padding:9px;border-radius:5px;overflow-wrap:anywhere;touch-action:pan-y'
       row.textContent = item + (channel && used.has(channel+':'+item) ? (english ? '  ✓ Selected' : '  ✓ 已选') : '')
       row.onmousedown = e => e.preventDefault()
       row.onclick = () => {
@@ -132,7 +138,13 @@ export function attachMenu(el: HTMLTextAreaElement, channels: Channel[], change:
         })
       }
     }
-    document.body.append(menu)
+    if (menu.popover === 'manual' && dialog) {
+      dialog.append(menu)
+      menu.showPopover()
+    } else {
+      menu.style.pointerEvents = 'auto'
+      document.body.append(menu)
+    }
     position()
     highlight()
   }

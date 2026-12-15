@@ -1,0 +1,137 @@
+import { useEffect, useRef, useState } from "react"
+import { useTranslation } from "react-i18next"
+import { ArrowDown, ArrowUp, ArrowDownToLine, ArrowUpToLine, Copy, Ellipsis, GripVertical, Trash2 } from "lucide-react"
+import { Button } from "@/components/ui/button"
+import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle, DialogTrigger, DialogDescription } from "@/components/ui/dialog"
+import { DropdownMenu, DropdownMenuTrigger, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator } from "@/components/ui/dropdown-menu"
+import { Textarea } from "@/components/ui/textarea"
+import type { ConsoleStatsBucket, ModelAlias, ProviderInfo } from "../types"
+import { attachMenu, findProvider, issues, merge, type Target } from "./route-helper"
+import { parseTargetText, repeatedTargets } from "./route-draft"
+import { RouteInfo } from "./route-info"
+
+function useEnglish() { return useTranslation().i18n.language.startsWith("en") }
+
+function CompleteText({ providers, value, change, label }: {
+  providers: ProviderInfo[]; value: string; change: (v: string) => void; label: string
+}) {
+  const en = useEnglish()
+  const input = useRef<HTMLTextAreaElement>(null)
+  const onInsert = useRef(change)
+  useEffect(() => { onInsert.current = change }, [change])
+  useEffect(() => {
+    if (input.current) return attachMenu(input.current, providers, v => onInsert.current(v), en)
+  }, [providers, en])
+  return <Textarea ref={input} aria-label={label} value={value} onChange={e => change(e.target.value)} spellCheck={false}
+    placeholder={en ? 'channel:model' : '渠道:模型'} className="min-h-28 max-h-[42dvh] resize-y font-mono text-base sm:text-sm" />
+}
+
+export function BatchTargets({ targets, providers, apply }: { targets: Target[]; providers: ProviderInfo[]; apply: (rows: Target[]) => void }) {
+  const en = useEnglish()
+  const [open, setOpen] = useState(false)
+  const [text, setText] = useState('')
+  const { targets: parsed, problems } = parseTargetText(text, providers, en)
+  const title = en ? 'Bulk edit' : '批量编辑'
+  return <Dialog open={open} onOpenChange={show => {
+    if (show) setText(targets.filter(t => t.provider || t.model).map(t => `${findProvider(providers,t.provider)?.channelName ?? t.provider}:${t.model}`).join('\n'))
+    setOpen(show)
+  }}>
+    <DialogTrigger asChild><Button type="button" variant="outline" size="xs">{title}</Button></DialogTrigger>
+    <DialogContent className="max-h-[90dvh] overflow-y-auto sm:max-w-xl">
+      <DialogHeader><DialogTitle>{title}</DialogTitle>
+        <DialogDescription>{en ? 'One channel:model per line, in priority order. Applying replaces draft targets only.' : '每行一个“渠道:模型”，首行为首选。可粘贴多行，应用时只替换草稿中的目标。'}</DialogDescription>
+      </DialogHeader>
+      <CompleteText providers={providers} value={text} change={setText} label={title} />
+      <div role="status" className="text-sm text-muted-foreground">{parsed.length} {en ? 'valid targets' : '个有效目标'}
+        {problems.map(line => <p className="text-destructive" key={line}>{en ? 'Line ' : '第 '}{line}</p>)}
+      </div>
+      <DialogFooter><Button variant="ghost" onClick={() => setOpen(false)}>{en ? 'Cancel' : '取消'}</Button>
+        <Button disabled={!parsed.length || !!problems.length} onClick={() => { apply(parsed); setOpen(false) }}>{en ? 'Apply to draft' : '应用到草稿'}</Button>
+      </DialogFooter>
+    </DialogContent>
+  </Dialog>
+}
+
+export function RowActions({ index, count, move, copy, remove }: {
+  index: number; count: number; move: (to: number) => void; copy: () => void; remove: () => void
+}) {
+  const en = useEnglish()
+  const [dragging, setDragging] = useState(false)
+  const [to, setTo] = useState(index)
+  const destination = (el: HTMLElement, y: number) => {
+    const rows = el.closest('[data-target-list]')?.querySelectorAll<HTMLElement>('[data-target-row]')
+    if (!rows?.length) return index
+    const next = Array.from(rows).findIndex(row => row.getBoundingClientRect().bottom >= y)
+    return next < 0 ? rows.length - 1 : next
+  }
+  return <>
+    <button type="button" className="flex h-9 min-w-10 touch-none select-none items-center justify-center gap-1 rounded text-muted-foreground hover:bg-muted focus-visible:ring-2 disabled:opacity-60 enabled:cursor-grab active:cursor-grabbing"
+      aria-label={`${en ? 'Move target' : '移动目标'} ${index+1}`} disabled={count < 2}
+      onKeyDown={e => { if (['ArrowUp','ArrowDown'].includes(e.key)) { e.preventDefault(); move(index + (e.key === 'ArrowUp' ? -1 : 1)) } }}
+      onPointerDown={e => { if(e.button !== 0) return; e.currentTarget.setPointerCapture(e.pointerId); setTo(index); setDragging(true) }}
+      onPointerMove={e => { if (dragging) setTo(destination(e.currentTarget,e.clientY)) }}
+      onPointerUp={e => { if(dragging) move(destination(e.currentTarget,e.clientY)); setDragging(false) }}
+      onLostPointerCapture={() => setDragging(false)}>
+      <GripVertical className="size-4"/><span className="font-mono text-xs">{index+1}</span>
+      {dragging && <span className="rounded bg-primary px-1 text-primary-foreground">→ {to+1}</span>}
+    </button>
+    <span className={index ? 'text-xs text-muted-foreground' : 'text-xs font-semibold text-primary'}>{index ? (en ? 'Backup' : '备用') : (en ? 'Primary' : '首选')}</span>
+    <DropdownMenu>
+      <DropdownMenuTrigger asChild><Button variant="ghost" size="icon-sm" className="ml-auto" aria-label={`${en ? 'Target actions' : '目标操作'} ${index+1}`}><Ellipsis/></Button></DropdownMenuTrigger>
+      <DropdownMenuContent align="end">
+        <DropdownMenuItem disabled={!index} onSelect={() => move(0)}><ArrowUpToLine/>{en ? 'Make primary' : '设为首选'}</DropdownMenuItem>
+        <DropdownMenuItem disabled={!index} onSelect={() => move(index-1)}><ArrowUp/>{en ? 'Move up' : '上移'}</DropdownMenuItem>
+        <DropdownMenuItem disabled={index===count-1} onSelect={() => move(index+1)}><ArrowDown/>{en ? 'Move down' : '下移'}</DropdownMenuItem>
+        <DropdownMenuItem disabled={index===count-1} onSelect={() => move(count-1)}><ArrowDownToLine/>{en ? 'Move to bottom' : '移至底部'}</DropdownMenuItem>
+        <DropdownMenuItem onSelect={copy}><Copy/>{en ? 'Copy target' : '复制此目标'}</DropdownMenuItem>
+        <DropdownMenuSeparator/>
+        <DropdownMenuItem disabled={count===1} className="text-destructive" onSelect={remove}><Trash2/>{en ? 'Remove' : '移除'}</DropdownMenuItem>
+      </DropdownMenuContent>
+    </DropdownMenu>
+  </>
+}
+
+export function ChannelStats({ provider, stats }: { provider: ProviderInfo; stats?: ConsoleStatsBucket }) {
+  const en = useEnglish()
+  const state = !provider.enabled ? (en ? 'Disabled' : '已禁用') : ({healthy: en?'Healthy':'正常', degraded: en?'Degraded':'不稳定', down: en?'Down':'异常', 'no-data': en?'Unknown':'状态未知'})[provider.healthStatus ?? 'no-data']
+  return <span className="inline-flex flex-wrap items-center gap-1 text-xs tabular-nums text-muted-foreground">
+    <span className={!provider.enabled || provider.healthStatus === 'down' ? 'text-destructive' : provider.healthStatus === 'healthy' ? 'text-primary' : ''}>{state}</span>
+    {stats?.requests ? <> · {((stats.requests - stats.errors) / stats.requests * 100).toFixed(1)}% · {stats.avg_duration_ms == null ? '—' : `${Math.round(stats.avg_duration_ms)} ms`} · {stats.requests} {en?'requests':'次'}</> : (en ? ' · No data' : ' · 暂无统计')}
+  </span>
+}
+
+export function InlineFallback({ alias, aliases, targets, providers, text, change, saved, save, busy, stale, message }: {
+  alias: string; aliases: ModelAlias[]; targets: Target[]; providers: ProviderInfo[]; text: string; change: (v:string)=>void;
+  saved: string; save: ()=>void; busy: boolean; stale: boolean; message: string
+}) {
+  const { t } = useTranslation()
+  const en = useEnglish()
+  const [expanded, setExpanded] = useState(!!text)
+  const repeats = repeatedTargets(text, targets, providers, aliases)
+  const warning = issues(text,providers,en)
+  const title = t('routes.failoverCustomTitle')
+  const dirty = text !== saved
+  return <section className="mt-5 space-y-2 border-t pt-4">
+    <div className="flex items-center gap-1"><h3 className="text-sm font-semibold">{title}</h3><RouteInfo topic="custom" label={title}/>
+      <Button type="button" variant="ghost" size="xs" className="ml-auto" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>{expanded ? (en?'Collapse':'收起') : text ? (en?'Edit':'编辑') : (en?'Add':'添加')}</Button>
+    </div>
+    <p className="text-xs leading-relaxed text-muted-foreground">{en ? 'Route targets already run first. Add only other models or aliases here.' : '路由中的备用目标会先尝试。这里只需填写其他模型或别名。'}</p>
+    {expanded && <>
+      <CompleteText providers={providers} value={text} change={change} label={title}/>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <DropdownMenu><DropdownMenuTrigger asChild><Button variant="outline" size="xs">{en?'Reference alias':'引用其他路由'}</Button></DropdownMenuTrigger>
+          <DropdownMenuContent align="start" className="max-h-64 overflow-auto">
+            {aliases.filter(a => a.enabled && a.alias !== alias).map(a => <DropdownMenuItem key={a.id} onSelect={() => change(merge(text,a.alias))}>{a.alias}</DropdownMenuItem>)}
+            {!aliases.some(a=>a.enabled && a.alias !== alias) && <DropdownMenuItem disabled>{en?'No other aliases':'暂无可引用的别名'}</DropdownMenuItem>}
+          </DropdownMenuContent></DropdownMenu>
+        <div className="flex gap-2"><Button variant="ghost" size="xs" disabled={!dirty || busy} onClick={()=>change(saved)}>{en?'Reset':'还原'}</Button>
+        <Button size="xs" variant="outline" disabled={!dirty || busy || stale || !!warning || !!repeats.length} onClick={save}>{en?'Save rule only':'仅保存回退规则'}</Button></div>
+      </div>
+      {stale && <p className="text-xs text-muted-foreground">{en?'Save the route first. Rule changes are saved separately.':'请先保存路由；回退规则需单独保存。'}</p>}
+      {!!warning && <p className="text-sm text-destructive">{warning}</p>}
+      {repeats.length > 0 && <p className="break-all text-xs text-destructive">{en?'Already in route: ':'已在路由中：'}{repeats.join(' · ')}</p>}
+    </>}
+    {dirty && <span className="text-xs text-muted-foreground">{en?'Rule not saved':'回退规则未保存'}</span>}
+    {message && <p role="status" className="text-sm">{message}</p>}
+  </section>
+}

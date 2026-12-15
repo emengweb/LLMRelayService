@@ -64,7 +64,9 @@ Here `fast` and `mini` are both virtual model names; each can be bound to a real
 
 Try the primary target, then the remaining alias targets, custom targets and global candidates. Each channel and resolved model pair is queued once. A retry stays on the current channel; only an actual switch consumes the fallback budget. Explicit channel paths never switch. Disabling global candidates does not disable alias backups or custom rules. Turning off failover stops both retries and switches.
 
-The console supports copying targets, inline completion and drafting rules. Review repeated channel/model pairs under global failover before removing them from the draft. Additional targets, aliases and unresolved entries are retained. Save explicitly. The route map shows configured candidates, not live cooldowns or time budgets.
+Hover, focus or tap the info icons for guidance. Use quick add, drag handles, row menus or bulk edit (one `channel:model` per line) to compose a route. Similar names require manual selection. Import or clone under More. Channel metrics summarize the last 24 hours, not live model probes.
+
+Save the route first, then save additional fallback targets separately. Review removals in configuration diagnostics before applying them to a draft; save explicitly. Execution preview uses draft targets and the route map uses saved settings. Neither sends inference requests or predicts live cooldowns.
 
 Smart recovery is opt-in. Defaults: eight attempts including the first, 45 seconds to first SSE progress and 120 seconds total before handoff. Set either timeout to zero to disable it. Enabled triggers and the first matching custom error rule determine whether to return, retry, switch or cool down and switch. Cooldowns honor `Retry-After`; retries are serialized per channel and model in each process (16 waiters). Avoid retries for non-idempotent requests.
 

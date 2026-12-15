@@ -67,6 +67,7 @@ import {
   deleteModelAlias,
   fetchGatewayFailoverPolicy,
   fetchModelAliases,
+  fetchUsageStats,
   fetchProviders,
   testProvider,
   toggleModelAlias,
@@ -77,9 +78,16 @@ import type { GatewayFailoverPolicyPayload, ModelAlias, ModelFallbackMode, Provi
 import type { TestProviderResult } from "@/features/dashboard/api"
 import type { RouteTab } from "@/features/dashboard/hooks/use-hash-route"
 
-import { attachMenu, format, issues, merge, findProvider, type Target } from "./route-helper"
+import { attachMenu, format, issues, findProvider, type Target } from "./route-helper"
 import { RelaySettings } from "./relay-settings"
-import { RouteOverlap } from "./route-overlap"
+import { RouteDiagnostics } from "./route-diagnostics"
+import { RouteTools } from "./route-tools"
+import { RouteInfo } from "./route-info"
+import { buildRoutePlan } from "./route-chain-model"
+import { RouteChain } from "./route-chain"
+import { moveTarget, updateRule } from "./route-draft"
+import { BatchTargets, ChannelStats, InlineFallback, RowActions } from "./route-editor-tools"
+import type { ConsoleStatsBucket } from "../types"
 import type { GatewayFailoverPolicy } from "../types"
 
 const EMPTY_FORM = {
@@ -139,83 +147,8 @@ function getProviderRef(provider: ProviderInfo): string {
   return provider.providerUuid || provider.channelName
 }
 
-function sortProvidersByRoutingPriority(providers: ProviderInfo[]): ProviderInfo[] {
-  return [...providers].sort((a, b) => {
-    if ((b.priority ?? 0) !== (a.priority ?? 0)) return (b.priority ?? 0) - (a.priority ?? 0)
-    return a.channelName.localeCompare(b.channelName)
-  })
-}
-
-function getModelRoutes(providers: ProviderInfo[], model: string, expectedType: ProviderInfo["type"], source: RouteMapRoute["source"] = "model"): RouteMapRoute[] {
-  return sortProvidersByRoutingPriority(providers)
-    .filter((provider) => provider.enabled)
-    .filter((provider) => provider.routingVisibility === "direct")
-    .filter((provider) => provider.type === expectedType)
-    .filter((provider) => provider.models.some((candidate) => candidate.model === model))
-    .map((provider) => ({
-      key: `${source}:${provider.channelName}:${model}`,
-      provider: provider.channelName,
-      type: provider.type,
-      model,
-      source,
-      modelKnown: true,
-    }))
-}
-
 function getAliasTargets(alias: ModelAlias): Array<{ provider: string; model: string }> {
   return alias.targets?.length ? alias.targets : [{ provider: alias.provider, model: alias.model }]
-}
-
-function getAliasRoute(alias: ModelAlias, providers: ProviderInfo[], source: RouteMapRoute["source"] = "alias", target = getAliasTargets(alias)[0]!): RouteMapRoute {
-  const provider = providers.find((candidate) => getProviderRef(candidate) === target.provider || candidate.channelName === target.provider)
-  return {
-    key: `${source}:${alias.alias}:${provider?.channelName ?? target.provider}:${target.model}`,
-    provider: provider?.channelName ?? target.provider,
-    type: provider?.type ?? "openai",
-    model: target.model,
-    source,
-    modelKnown: provider?.models.some((candidate) => candidate.model === target.model) ?? false,
-  }
-}
-
-function getAliasRoutes(alias: ModelAlias, providers: ProviderInfo[], source: RouteMapRoute["source"] = "alias"): RouteMapRoute[] {
-  return getAliasTargets(alias).filter(target => findProvider(providers, target.provider)?.enabled).map((target) => getAliasRoute(alias, providers, source, target))
-}
-
-function isAliasRoutable(alias: ModelAlias, providers: ProviderInfo[]): boolean {
-  if (!alias.enabled) return false
-  return getAliasTargets(alias).some((target) => {
-    const provider = providers.find((candidate) => getProviderRef(candidate) === target.provider || candidate.channelName === target.provider)
-    return provider?.enabled === true
-  })
-}
-
-function getRouteIdentity(route: RouteMapRoute): string {
-  return `${route.provider}:${route.type}:${route.model}`
-}
-
-function resolveFallbackTarget(target: string, aliases: ModelAlias[], providers: ProviderInfo[], expectedType: ProviderInfo["type"]): RouteMapRoute[] {
-  const alias = aliases.find((candidate) => candidate.enabled && candidate.alias === target)
-  if (alias) {
-    return getAliasRoutes(alias, providers, "custom").filter((route) => route.type === expectedType)
-  }
-
-  const separatorIndex = target.indexOf(":")
-  if (separatorIndex <= 0 || separatorIndex === target.length - 1) return []
-
-  const providerRef = target.slice(0, separatorIndex).trim()
-  const model = target.slice(separatorIndex + 1).trim()
-  const provider = providers.find((candidate) => getProviderRef(candidate) === providerRef || candidate.channelName === providerRef)
-  if (!provider?.enabled || provider.type !== expectedType || !provider.models.some((candidate) => candidate.model === model)) return []
-
-  return [{
-    key: `custom:${provider.channelName}:${model}`,
-    provider: provider.channelName,
-    type: provider.type,
-    model,
-    source: "custom",
-    modelKnown: true,
-  }]
 }
 
 function buildRouteMapEntries(
@@ -224,67 +157,30 @@ function buildRouteMapEntries(
   policy: GatewayFailoverPolicyPayload | null,
 ): RouteMapEntry[] {
   const allRequestModels = new Map<string, { model: string; type: ProviderInfo["type"] }>()
-  const routableAliases = aliases.filter((alias) => isAliasRoutable(alias, providers))
-  const enabledProviders = providers.filter((candidate) => candidate.enabled)
-  const directEnabledProviders = enabledProviders.filter((candidate) => candidate.routingVisibility === "direct")
-
-  for (const provider of directEnabledProviders) {
-    for (const model of provider.models) allRequestModels.set(`${provider.type}:${model.model}`, { model: model.model, type: provider.type })
+  for (const p of providers) {
+    if (!p.enabled || p.routingVisibility !== "direct") continue
+    for (const m of p.models) allRequestModels.set(`${p.type}:${m.model}`, { model: m.model, type: p.type })
   }
-  for (const alias of routableAliases) {
-    for (const route of getAliasRoutes(alias, providers)) {
-      allRequestModels.set(`${route.type}:${alias.alias}`, { model: alias.alias, type: route.type })
+  for (const alias of aliases) {
+    if (!alias.enabled) continue
+    for (const target of getAliasTargets(alias)) {
+      const p = findProvider(providers, target.provider)
+      if (p?.enabled) allRequestModels.set(`${p.type}:${alias.alias}`, { model: alias.alias, type: p.type })
     }
   }
-
-  const enabledAliasesByName = new Map(routableAliases.map((alias) => [alias.alias, alias]))
-  const customFallbacksByModel = new Map(policy?.customModelFallbacks.map((rule) => [rule.model, rule.fallbacks]) ?? [])
-  const anyModelRoutes = sortProvidersByRoutingPriority(directEnabledProviders).flatMap((provider) => provider.models.map((model) => ({
-    key: `any_model:${provider.channelName}:${model.model}`,
-    provider: provider.channelName,
-    type: provider.type,
-    model: model.model,
-    source: "any_model" as const,
-    modelKnown: true,
-  })))
 
   return Array.from(allRequestModels.values()).sort((a, b) => {
     const modelSort = a.model.localeCompare(b.model)
     return modelSort !== 0 ? modelSort : a.type.localeCompare(b.type)
   }).map(({ model: requestModel, type: requestType }) => {
-    const alias = enabledAliasesByName.get(requestModel)
-    const aliasRoutes = alias ? getAliasRoutes(alias, providers).filter((route) => route.type === requestType) : []
-    const matchedAlias = aliasRoutes.length > 0 ? alias : undefined
-    const modelRoutes = getModelRoutes(providers, requestModel, requestType)
-    const primaryRoutes = (matchedAlias ? aliasRoutes : modelRoutes).slice(0, 1)
-    const customRoutes = policy?.enabled === false
-      ? []
-      : (customFallbacksByModel.get(requestModel) ?? []).flatMap((target) => resolveFallbackTarget(target, routableAliases, providers, requestType))
-    const sitePolicyRoutes = policy?.enabled === false
-      ? []
-      : policy?.modelFallbackMode === "any_model"
-      ? anyModelRoutes.filter((route) => route.type === requestType)
-      : policy?.modelFallbackMode === "same_model"
-        ? matchedAlias ? primaryRoutes : modelRoutes
-        : []
-    const seenRoutes = new Set(primaryRoutes.map(getRouteIdentity))
-    const aliasBackups = policy?.enabled ? aliasRoutes.slice(1) : []
-    const fallbackRoutes = [...aliasBackups, ...customRoutes, ...sitePolicyRoutes]
-      .filter((route) => {
-        const routeIdentity = getRouteIdentity(route)
-        if (seenRoutes.has(routeIdentity)) return false
-        seenRoutes.add(routeIdentity)
-        return true
-      })
-      .slice(0, policy?.maxFallbackAttempts ?? 0)
-
+    const plan = buildRoutePlan({ requestModel, requestType, aliases, providers, policy })
+    const isAlias = aliases.some(a => a.enabled && a.alias === requestModel)
     return {
-      requestModel,
-      requestType,
-      kind: matchedAlias && modelRoutes.length > 0 ? "alias_override" : matchedAlias ? "alias" : "model",
-      primaryRoutes,
-      fallbackRoutes,
-      hiddenRoutes: matchedAlias ? modelRoutes : [],
+      requestModel, requestType,
+      kind: isAlias ? (plan.coveredRoutes.length ? "alias_override" : "alias") : "model",
+      primaryRoutes: plan.primary ? [plan.primary] : [],
+      fallbackRoutes: plan.fallbackCandidates.slice(0, plan.maxSwitches),
+      hiddenRoutes: plan.coveredRoutes,
     }
   })
 }
@@ -383,13 +279,16 @@ function FailoverTriggerCheckbox({
 function AliasForm({
   draft,
   providers,
-  onChange,
+  stats, copy, onChange,
 }: {
   draft: typeof EMPTY_FORM
   providers: ProviderInfo[]
+  stats: Map<string, ConsoleStatsBucket>
+  copy: (targets: Target[]) => void
   onChange: (patch: Partial<typeof EMPTY_FORM>) => void
 }) {
-  const { t } = useTranslation()
+  const { t, i18n } = useTranslation()
+  const en = i18n.language.startsWith("en")
   const targets = draft.targets.length > 0 ? draft.targets : [createTargetDraft()]
   const updateTarget = (id: string, patch: Partial<RouteTargetDraft>) => {
     onChange({
@@ -417,7 +316,7 @@ function AliasForm({
       <Field>
         <div className="flex items-center justify-between gap-3">
           <div>
-            <FieldLabel>{t("routes.routeTargetsLabel")}</FieldLabel>
+            <div className="flex items-center gap-1"><FieldLabel>{t("routes.routeTargetsLabel")}</FieldLabel><RouteInfo topic="targets" label={t("routes.routeTargetsLabel")} /></div>
             <FieldDescription>{t("routes.routeTargetsHint")}</FieldDescription>
           </div>
           <Button type="button" variant="outline" size="xs" onClick={() => onChange({ targets: [...targets, createTargetDraft()] })}>
@@ -425,14 +324,19 @@ function AliasForm({
             {t("routes.routeTargetAdd")}
           </Button>
         </div>
-        <div className="grid gap-3">
+        <div className="flex items-center text-xs text-muted-foreground">{en ? 'Channel · 24h success / mean time' : '渠道 · 近 24 小时成功率 / 平均耗时'}<RouteInfo topic="metrics" label={en ? 'Channel statistics' : '渠道统计'} /></div>
+        <div data-target-list className="grid min-w-0 gap-2">
           {targets.map((target, index) => {
-            const selectedProvider = providers.find((p) => (p.providerUuid || p.channelName) === target.provider)
+            const selectedProvider = findProvider(providers, target.provider)
             const availableModels = selectedProvider?.models ?? []
 
             return (
-              <div key={target.id} className="grid gap-2 border border-border/70 p-3 md:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto]">
-                <Select value={target.provider} onValueChange={(value) => updateTarget(target.id, { provider: value, model: "" })}>
+              <div key={target.id} data-target-row className="min-w-0 rounded-lg border border-border/70 px-3 pb-3">
+                <div className="flex items-center gap-1">
+                  <RowActions index={index} count={targets.length} copy={() => copy([target])} remove={() => removeTarget(target.id)} move={to => onChange({ targets: moveTarget(targets, index, to) })} />
+                </div>
+                <div className="grid min-w-0 gap-2 sm:grid-cols-2 [&_[data-slot=select-trigger]]:w-full [&_[data-slot=select-trigger]]:min-w-0 [&_[data-slot=select-value]]:truncate">
+                <Select value={selectedProvider ? getProviderRef(selectedProvider) : target.provider} onValueChange={(value) => updateTarget(target.id, { provider: value, model: "" })}>
                   <SelectTrigger>
                     <SelectValue placeholder={t("routes.selectProvider")} />
                   </SelectTrigger>
@@ -464,10 +368,11 @@ function AliasForm({
                     </SelectGroup>
                   </SelectContent>
                 </Select>
-                <Button type="button" variant="ghost" size="xs" className="justify-self-end text-destructive hover:text-destructive" onClick={() => removeTarget(target.id)} disabled={targets.length <= 1}>
-                  <X data-icon="inline-start" />
-                  {index === 0 ? t("routes.routeTargetPrimary") : t("common.delete")}
-                </Button>
+                </div>
+                {selectedProvider && <ChannelStats provider={selectedProvider} stats={stats.get(selectedProvider.channelName)} />}
+                {target.provider && !selectedProvider && <p className="text-xs text-destructive">{en ? 'Missing channel' : '渠道不存在'} · {target.provider}</p>}
+                {target.model && selectedProvider && !availableModels.some(m => m.model === target.model) && <p className="text-xs text-destructive">{en ? 'Unlisted model' : '未声明模型'} · {target.model}</p>}
+
               </div>
             )
           })}
@@ -622,7 +527,7 @@ function GlobalFailoverEditor({
   return (
     <>
       <div className="flex flex-wrap items-center gap-2.5 border-b border-border px-4 sm:px-7 py-4">
-        <span className="text-[15px] font-extrabold">{t("routes.failoverGlobalTitle")}</span>
+        <span className="text-[15px] font-extrabold">{t("routes.failoverGlobalTitle")}</span><RouteInfo topic="global" label={t("routes.failoverGlobalTitle")} />
         <span className="rounded-md bg-accent px-2 py-0.5 text-[10.5px] font-semibold text-accent-foreground">
           {t("routes.failoverGlobalChip")}
         </span>
@@ -670,7 +575,7 @@ function GlobalFailoverEditor({
           </Field>
 
           <Field>
-            <FieldLabel>{t("routes.failoverMode")}</FieldLabel>
+            <div className="flex items-center gap-1"><FieldLabel>{t("routes.failoverMode")}</FieldLabel><RouteInfo topic="mode" label={t("routes.failoverMode")} /></div>
             <FieldDescription>
               {t("routes.failoverCurrentMode")}: <span className="font-semibold text-foreground">{failoverModeLabel}</span>
             </FieldDescription>
@@ -695,7 +600,7 @@ function GlobalFailoverEditor({
             <FieldLabel>{t("routes.failoverRetryRow")}</FieldLabel>
             <div className="grid grid-cols-2 gap-3">
               <div>
-                <div className="mb-1 text-[12px] text-muted-foreground">{t("routes.failoverRetryAttempts")}</div>
+                <div className="mb-1 flex items-center text-[12px] text-muted-foreground">{t("routes.failoverRetryAttempts")}<RouteInfo topic="retry" label={t("routes.failoverRetryAttempts")} /></div>
                 <Input
                   type="number"
                   className="font-mono"
@@ -707,7 +612,7 @@ function GlobalFailoverEditor({
                 </div>
               </div>
               <div>
-                <div className="mb-1 text-[12px] text-muted-foreground">{t("routes.failoverMaxFallbackAttempts")}</div>
+                <div className="mb-1 flex items-center text-[12px] text-muted-foreground">{t("routes.failoverMaxFallbackAttempts")}<RouteInfo topic="switches" label={t("routes.failoverMaxFallbackAttempts")} /></div>
                 <Input
                   type="number"
                   className="font-mono"
@@ -722,7 +627,7 @@ function GlobalFailoverEditor({
           </Field>
 
           <Field>
-            <FieldLabel>{t("routes.failoverTriggers")}</FieldLabel>
+            <div className="flex items-center gap-1"><FieldLabel>{t("routes.failoverTriggers")}</FieldLabel><RouteInfo topic="triggers" label={t("routes.failoverTriggers")} /></div>
             <FieldDescription>{t("routes.failoverTriggersHint")}</FieldDescription>
             <div className="grid grid-cols-2 gap-y-2.5">
               <FailoverTriggerCheckbox
@@ -824,7 +729,7 @@ function CustomFallbackEditor({
   return (
     <>
       <div className="flex flex-wrap items-center gap-2.5 border-b border-border px-4 sm:px-7 py-4">
-        <span className="text-[15px] font-extrabold">{t("routes.failoverCustomRuleTitle")}</span>
+        <span className="text-[15px] font-extrabold">{t("routes.failoverCustomRuleTitle")}</span><RouteInfo topic="custom" label={t("routes.failoverCustomRuleTitle")} />
         <span className="font-mono text-[11px] text-muted-foreground">{rule.model || `${english ? "Rule" : "规则"} ${index + 1}`}</span>
         <Button
           type="button"
@@ -851,7 +756,7 @@ function CustomFallbackEditor({
             />
           </Field>
           <Field>
-            <FieldLabel>{t("routes.failoverCustomFallbackModels")}</FieldLabel>
+            <div className="flex items-center gap-1"><FieldLabel>{t("routes.failoverCustomFallbackModels")}</FieldLabel><RouteInfo topic="custom" label={t("routes.failoverCustomFallbackModels")} /></div>
             <FieldDescription>{t("routes.failoverCustomFallbackHint")}</FieldDescription>
             {issues(rule.fallbacksText, providers, english) && <small role="status">{issues(rule.fallbacksText, providers, english)}</small>}
             <Textarea ref={textarea}
@@ -898,6 +803,8 @@ export function RoutesPage({
   const [failoverPolicy, setFailoverPolicy] = useState<GatewayFailoverPolicyPayload | null>(null)
   const [undo, setUndo] = useState<{ before: FailoverFormState; after: FailoverFormState } | null>(null)
   const [copyStatus, setCopyStatus] = useState("")
+  const [stats, setStats] = useState(new Map<string, ConsoleStatsBucket>())
+  const [search, setSearch] = useState("")
   const [failoverForm, setFailoverForm] = useState<FailoverFormState | null>(null)
   const [error, setError] = useState("")
   const [failoverError, setFailoverError] = useState("")
@@ -909,6 +816,9 @@ export function RoutesPage({
   const [editTarget, setEditTarget] = useState<ModelAlias | null>(null)
   const [creatingAlias, setCreatingAlias] = useState(false)
   const [draft, setDraft] = useState(EMPTY_FORM)
+  const [previousTargets, setPreviousTargets] = useState<RouteTargetDraft[] | null>(null)
+  const [localRule, setLocalRule] = useState<{model: string; text: string} | null>(null)
+  const [ruleMessage, setRuleMessage] = useState("")
   const [submitting, setSubmitting] = useState(false)
   const [submitError, setSubmitError] = useState("")
   const [aliasFeedback, setAliasFeedback] = useState("")
@@ -958,8 +868,70 @@ export function RoutesPage({
   useEffect(() => {
     void load()
   }, [load])
+  useEffect(() => {
+    if (!providers.length) return
+    let live = true
+    fetchUsageStats(new URLSearchParams({range: "24h"})).then(data => {
+      if (live) setStats(new Map(data.stats.routes.map(row => [row.key, row])))
+    }).catch(() => { if (live) setStats(new Map()) })
+    return () => { live = false }
+  }, [providers])
+
+  const targetChanged = !!editTarget && JSON.stringify(getAliasTargets(editTarget).map(t => [t.provider,t.model])) !== JSON.stringify(draft.targets.map(t => [t.provider,t.model]))
+  const filteredAliases = (aliases ?? []).filter(a => {
+    const term = search.trim().toLowerCase()
+    return !term || a.alias.toLowerCase().includes(term) || getAliasTargets(a).some(target =>
+      `${findProvider(providers, target.provider)?.channelName ?? target.provider}:${target.model}`.toLowerCase().includes(term))
+  })
+  const modelName = draft.alias.trim()
+  const savedText = failoverPolicy?.customModelFallbacks.find(r => r.model === modelName)?.fallbacks.join("\n") ?? ""
+  const ruleText = localRule?.text ?? savedText
+  const previewAliases = (aliases ?? []).map(row => row.id === editTarget?.id ? { ...row, alias: modelName, targets: draft.targets } : row)
+  const ruleDirty = !!localRule && (localRule.text !== savedText || localRule.model !== modelName)
+  const sameAlias = !!editTarget && editTarget.alias === modelName
+  const sharedDirty = !!failoverForm && !!failoverPolicy && JSON.stringify(failoverForm) !== JSON.stringify(toFailoverForm(failoverPolicy))
+  const edited = editTarget ? targetChanged || !sameAlias || draft.description !== (editTarget.description ?? "") || draft.visible !== editTarget.visible || draft.returnRealModel !== !!editTarget.returnRealModel : creatingAlias && (!!draft.alias || draft.targets.some(t => t.provider || t.model))
+  const confirmDiscard = () => !submitting && !savingFailover && (!(ruleDirty || edited) || window.confirm(english ? "Discard unsaved edits?" : "放弃当前未保存的更改？"))
+  function resetEditor() {
+    setPreviousTargets(null); setLocalRule(null); setRuleMessage("")
+  }
+  function changeTargets(rows: Target[]) {
+    setPreviousTargets(draft.targets)
+    setDraft({ ...draft, targets: rows.map(row => createTargetDraft(row.provider, row.model)) })
+  }
+  function cloneRoute(name: string, rows: Target[], settings: boolean, copyRule: boolean) {
+    if (!confirmDiscard()) return
+    if (copyRule && failoverPolicy?.customModelFallbacks.some(r => r.model === name)) {
+      setSubmitError(english ? "A rule already exists for this name." : "新名称已有回退规则，未覆盖。")
+      return
+    }
+    resetEditor()
+    setEditTarget(null); setCreatingAlias(true); setSubmitError("")
+    setDraft({ ...(settings ? draft : EMPTY_FORM), alias: name, targets: rows.map(row => createTargetDraft(row.provider, row.model)) })
+    if (copyRule && ruleText) setLocalRule({ model: name, text: ruleText })
+  }
+  async function saveInlineRule() {
+    if (!sameAlias || (localRule?.model && localRule.model !== modelName) || targetChanged || !failoverPolicy || !ruleDirty || savingFailover || sharedDirty) return
+    if (!ruleText.trim() && !window.confirm(english ? "Remove this rule?" : "确认删除这条自定义回退规则？")) return
+    try {
+      setSavingFailover(true); setRuleMessage("")
+      const latest = await fetchGatewayFailoverPolicy()
+      if (latest.updatedAt !== failoverPolicy.updatedAt) throw Error(english ? "Rules changed. Refresh before saving." : "策略已被修改，请刷新后再保存。")
+      const form = toFailoverForm(latest)
+      const rules = updateRule(form.customModelFallbacks, modelName, ruleText)
+      const customModelFallbacks = parseCustomModelFallbacks(rules, latest.limits, t)
+      const next = await updateGatewayFailoverPolicy({ ...form.recovery, customModelFallbacks })
+      setFailoverPolicy(next); setFailoverForm(toFailoverForm(next)); setLocalRule(null); setUndo(null)
+      setSelectedRuleIndex(null); setRuleMessage(t("routes.failoverSaved"))
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err)
+      if (!handleUnauth(message)) setRuleMessage(message)
+    } finally { setSavingFailover(false) }
+  }
 
   const openCreate = () => {
+    if (!confirmDiscard() || savingFailover) return
+    resetEditor()
     setEditTarget(null)
     setCreatingAlias(true)
     setDraft({ ...EMPTY_FORM, targets: [createTargetDraft()] })
@@ -968,6 +940,8 @@ export function RoutesPage({
   }
 
   const openEdit = (alias: ModelAlias) => {
+    if (editTarget?.id === alias.id || !confirmDiscard() || savingFailover) return
+    resetEditor()
     setEditTarget(alias)
     setCreatingAlias(false)
     setDraft({
@@ -982,6 +956,8 @@ export function RoutesPage({
   }
 
   const closeAliasPane = () => {
+    if (!confirmDiscard() || savingFailover) return
+    resetEditor()
     setEditTarget(null)
     setCreatingAlias(false)
     setSubmitError("")
@@ -994,6 +970,10 @@ export function RoutesPage({
       description: draft.description.trim() || null,
       visible: draft.visible,
       returnRealModel: draft.returnRealModel,
+    }
+    if (ruleDirty && localRule?.model && localRule.model !== trimmed.alias) {
+      setSubmitError(english ? "Restore the original name or reset the rule draft before renaming." : "请先还原回退草稿，或恢复原名称后保存规则，再修改别名。")
+      return
     }
     if (!trimmed.alias || trimmed.targets.length === 0 || trimmed.targets.some((target) => !target.provider || !target.model)) {
       setSubmitError(t("routes.requiredFieldsError"))
@@ -1012,6 +992,7 @@ export function RoutesPage({
         setEditTarget(created)
         setCreatingAlias(false)
       }
+      setPreviousTargets(null)
       setAliasFeedback(t("routes.aliasSavedToast"))
       window.setTimeout(() => setAliasFeedback(""), 1800)
       setDialogOpen(false)
@@ -1042,7 +1023,7 @@ export function RoutesPage({
       await deleteModelAlias(id)
       setAliases((cur) => cur?.filter((a) => a.id !== id) ?? null)
       setTestResults((cur) => { const next = new Map(cur); next.delete(id); return next })
-      if (editTarget?.id === id) closeAliasPane()
+      if (editTarget?.id === id) { resetEditor(); setEditTarget(null); setCreatingAlias(false) }
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err)
       if (handleUnauth(message)) return
@@ -1076,6 +1057,10 @@ export function RoutesPage({
 
   const handleFailoverSave = async () => {
     if (!failoverPolicy || !failoverForm) return
+    if (ruleDirty) {
+      setFailoverError(english ? "Finish or reset the rule draft in Routes first." : "请先在路由策略中保存或还原回退草稿。")
+      return
+    }
     try {
       setSavingFailover(true)
       setFailoverError("")
@@ -1096,6 +1081,9 @@ export function RoutesPage({
         failoverPolicy.limits,
         t,
       )
+      if ((await fetchGatewayFailoverPolicy()).updatedAt !== failoverPolicy.updatedAt) {
+        throw Error(english ? "Rules changed. Refresh before saving." : "策略已变更，请刷新后再保存。")
+      }
       const next = await updateGatewayFailoverPolicy({
         ...failoverForm.recovery,
         enabled: failoverForm.enabled,
@@ -1167,37 +1155,14 @@ export function RoutesPage({
     }
   }
 
-  function generateFallback(replace: boolean) {
-    if (!failoverForm || !failoverPolicy || savingFailover) return
-    const model = draft.alias.trim()
-    if (!model) return window.alert(english ? "Enter an alias first" : "请先填写别名")
-    try {
-      const source = format(draft.targets, providers, english)
-      const rules = [...failoverForm.customModelFallbacks]
-      const matches = rules.filter(rule => rule.model.trim() === model)
-      if (matches.length > 1) return window.alert(english ? "Multiple rules have the same name" : "存在多个同名回退规则")
-      const index = matches.length ? rules.indexOf(matches[0]) : rules.length
-      const old = rules[index]?.fallbacksText ?? ""
-      const fallbacksText = replace ? merge("", source) : merge(old, source, providers)
-      const limits = failoverPolicy.limits
-      if (index >= limits.customModelFallbackRules.max || new Set(fallbacksText.split(/[,\n]/).map(s => s.trim()).filter(Boolean)).size > limits.customModelFallbacksPerRule.max) {
-        return window.alert(english ? "Fallback rule limit exceeded" : "超出回退规则数量限制")
-      }
-      if (replace && old && !window.confirm(`${english ? `Replace fallbacks for ${model}?` : `替换 ${model} 的回退内容？`}
-${fallbacksText}`)) return
-      rules[index] = { model, fallbacksText }
-      const after = { ...failoverForm, customModelFallbacks: rules }
-      setUndo({ before: failoverForm, after })
-      setFailoverForm(after)
-      setSelectedRuleIndex(index)
-      setShowRule(true)
-      setFailoverError("")
-      setFailoverFeedback(english ? "Draft only. Existing route targets are not retried as fallbacks." : "草稿未保存。与路由重复的目标不会再次尝试。")
+  const diagnose = failoverForm && <RouteDiagnostics aliases={aliases ?? []} providers={providers}
+    rules={failoverForm.customModelFallbacks} disabled={savingFailover || ruleDirty}
+    onApply={customModelFallbacks => {
+      const after = { ...failoverForm, customModelFallbacks }
+      setUndo({ before: failoverForm, after }); setFailoverForm(after); setSelectedRuleIndex(null)
+      setShowRule(true); setFailoverFeedback(english ? "Draft only. Save to apply." : "仅更新草稿，保存后生效。")
       onTabChange?.("failover")
-    } catch (err) {
-      window.alert(String(err))
-    }
-  }
+    }} />
 
   const failoverModeLabel = failoverForm?.modelFallbackMode === "any_model"
     ? t("routes.failoverModeAnyModel")
@@ -1212,7 +1177,7 @@ ${fallbacksText}`)) return
         <div className="flex items-center justify-between border-b border-border">
           <TabsList
             variant="line"
-            className="!h-auto w-auto flex-1 gap-0 justify-start overflow-x-auto border-none bg-transparent px-2 sm:px-8 py-0"
+            className="!h-auto min-w-0 w-auto flex-1 gap-0 justify-start overflow-x-auto border-none bg-transparent px-0 sm:px-8 py-0"
           >
             {(
               [
@@ -1220,18 +1185,21 @@ ${fallbacksText}`)) return
                 ["failover", t("routes.tabFailover")],
                 ["map", t("routes.tabRouteMap")],
               ] as const
-            ).map(([value, label], i, arr) => (
+            ).map(([value, label]) => (
+              <div key={value} className="mr-1 flex shrink-0 items-center last:mr-0 sm:mr-5">
               <TabsTrigger
-                key={value}
+
                 value={value}
                 className={cn(
                   "h-auto flex-none px-0.5 py-[13px] text-[13px] font-medium text-muted-foreground after:bottom-0 data-[state=active]:font-bold data-[state=active]:text-foreground",
-                  i < arr.length - 1 && "mr-3 sm:mr-[26px]",
+                  "max-sm:text-xs",
                 )}
                 style={{ "--tabs-line-color": "var(--primary)", "--tabs-line-bottom": "0px" } as React.CSSProperties}
               >
                 {label}
               </TabsTrigger>
+              <RouteInfo topic={value} label={label} />
+              </div>
             ))}
           </TabsList>
           <div className="flex items-center gap-2 pr-1 sm:pr-4">
@@ -1239,8 +1207,11 @@ ${fallbacksText}`)) return
               type="button"
               variant="outline"
               size="sm"
-              onClick={load}
-              disabled={loading}
+              onClick={() => {
+                if ((sharedDirty || ruleDirty || editTarget || creatingAlias) && !window.confirm(english ? "Refresh and discard drafts?" : "确定刷新并放弃当前草稿？")) return
+                resetEditor(); setEditTarget(null); setCreatingAlias(false); setSelectedRuleIndex(null); setUndo(null); void load()
+              }}
+              disabled={loading || savingFailover || submitting}
             >
               <RefreshCw className={loading ? "animate-spin" : ""} />
               <span className="max-sm:sr-only">{t("common.refresh")}</span>
@@ -1261,7 +1232,7 @@ ${fallbacksText}`)) return
             <div className="grid min-w-0 min-h-[calc(100dvh-12rem)] flex-1 grid-cols-1 overflow-hidden lg:grid-cols-[1fr_1.15fr]">
               {/* Rule list */}
               <div className={cn("flex min-h-0 min-w-0 flex-col border-b border-border lg:border-b-0 lg:border-r [overflow-wrap:anywhere]", (showRule) && "max-lg:hidden")}>
-                <div className="flex items-center justify-between gap-2 border-b border-border px-5 py-3">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border px-3 py-3 sm:px-5">
                   <span className="text-[13px] text-muted-foreground">
                     {t("routes.failoverSidebarCount", { count: failoverForm.customModelFallbacks.length })}
                   </span>
@@ -1270,7 +1241,7 @@ ${fallbacksText}`)) return
                       type="button"
                       variant="outline"
                       size="xs"
-                      onClick={() => failoverPolicy && setFailoverForm(toFailoverForm(failoverPolicy))}
+                      onClick={() => {setFailoverForm(toFailoverForm(failoverPolicy)); setSelectedRuleIndex(null); setUndo(null)}}
                       disabled={savingFailover}
                     >
                       <RotateCcw data-icon="inline-start" />
@@ -1318,7 +1289,7 @@ ${fallbacksText}`)) return
 
                   {/* Per-model rules */}
                   <div className="px-5 pb-1 pt-4 text-[11px] font-semibold uppercase tracking-[0.04em] text-muted-foreground/70">
-                    {t("routes.failoverModelRulesHeader")} · {failoverForm.customModelFallbacks.length}
+                    {t("routes.failoverModelRulesHeader")}<RouteInfo topic="custom" label={t("routes.failoverCustomTitle")} /> · {failoverForm.customModelFallbacks.length}
                   </div>
                   {failoverForm.customModelFallbacks.length === 0 ? (
                     <div className="px-5 py-6 text-[12px] text-muted-foreground/70">
@@ -1376,10 +1347,8 @@ ${fallbacksText}`)) return
                 <Button variant="ghost" className="h-11 justify-start lg:hidden" onClick={() => setShowRule(false)}>← {english ? "All rules" : "全部规则"}</Button>
                 {selectedRuleIndex === null ? (
                   <>
-                  <RouteOverlap aliases={aliases ?? []} providers={providers} rules={failoverForm.customModelFallbacks} disabled={savingFailover} onApply={(customModelFallbacks) => {
-                    const after = { ...failoverForm, customModelFallbacks }
-                    setUndo({before: failoverForm, after}); setFailoverForm(after); setFailoverFeedback("")
-                  }} />
+
+                  <div className="flex flex-wrap items-center justify-end gap-2 px-4 py-2">{diagnose}</div>
                   {undo && undo.after === failoverForm && <Button variant="outline" onClick={() => {setFailoverForm(undo.before);setUndo(null)}}>{i18n.language.startsWith("en") ? "Undo draft change" : "撤销草稿更改"}</Button>}
                   <GlobalFailoverEditor
                     failoverForm={failoverForm}
@@ -1395,14 +1364,7 @@ ${fallbacksText}`)) return
                   </>
                 ) : (
                   <>
-                  {undo && undo.after === failoverForm && (
-                    <Button variant="outline" size="xs" disabled={savingFailover} onClick={() => {
-                      setFailoverForm(undo.before)
-                      setSelectedRuleIndex(null)
-                      setFailoverFeedback("")
-                      setUndo(null)
-                    }}>{english ? "Undo" : "撤销生成"}</Button>
-                  )}
+
                   <CustomFallbackEditor
                     providers={providers}
                     key={selectedRuleIndex}
@@ -1512,18 +1474,21 @@ ${fallbacksText}`)) return
             <div className="grid min-w-0 min-h-[calc(100dvh-12rem)] flex-1 grid-cols-1 overflow-hidden lg:grid-cols-[1fr_1.05fr]">
               {/* Alias list */}
               <div className={cn("flex min-h-0 min-w-0 flex-col border-b border-border lg:border-b-0 lg:border-r [overflow-wrap:anywhere]", (editTarget || creatingAlias) && "max-lg:hidden")}>
-                <div className="flex items-center justify-between gap-2 border-b border-border px-5 py-3">
-                  <span className="text-[13px] text-muted-foreground">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border px-3 py-3 sm:px-5">
+                  <span className="mr-auto text-[13px] text-muted-foreground">
                     {hasAliases
                       ? t("routes.aliasSidebarCount", { count: aliases.length })
                       : t("routes.emptyTitle")}
                   </span>
+                  {diagnose}
                   <Button type="button" size="sm" onClick={openCreate}>
                     <Plus data-icon="inline-start" />
                     {t("routes.newAlias")}
                   </Button>
                 </div>
+                <div className="px-4 py-2"><Input type="search" aria-label={english ? "Search routes" : "搜索路由"} placeholder={english ? "Search alias, channel or model" : "搜索别名、渠道或模型"} value={search} onChange={e => setSearch(e.target.value)} /></div>
                 <div className="flex flex-1 flex-col overflow-auto">
+                  {hasAliases && !filteredAliases.length && <p className="p-5 text-sm text-muted-foreground">{english ? "No matches" : "没有匹配的路由"}</p>}
                   {!hasAliases ? (
                     <div className="flex h-full min-h-[200px] flex-col items-center justify-center gap-1 px-6 text-center text-xs text-muted-foreground">
                       <GitFork className="h-8 w-8 text-muted-foreground/60" />
@@ -1531,7 +1496,7 @@ ${fallbacksText}`)) return
                       <div>{t("routes.emptyDescription")}</div>
                     </div>
                   ) : (
-                    aliases.map((alias) => {
+                    filteredAliases.map((alias) => {
                       const selected = editTarget?.id === alias.id
                       const targets = getAliasTargets(alias).map(target => ({ ...target, provider: findProvider(providers, target.provider)?.channelName ?? target.provider }))
                       const primary = targets[0]
@@ -1649,16 +1614,32 @@ ${fallbacksText}`)) return
                       </div>
                     </div>
                     <div className="flex-1 overflow-auto px-4 sm:px-7 py-6">
-                      <div className="sticky top-0 z-10 mb-3 flex flex-wrap gap-2 bg-card py-1">
+                      <div className="mb-3 flex flex-wrap items-center gap-2 bg-card py-1 sm:sticky sm:top-0 sm:z-10 [&_button]:max-lg:min-h-11">
                         <Button size="xs" variant="outline" onClick={() => copyTargets(draft.targets)}>{english ? "Copy targets" : "复制配置"}</Button>
-                        <Button size="xs" disabled={savingFailover} onClick={() => generateFallback(false)}>{english ? "Add to fallback" : "生成 / 追加回退"}</Button>
-                        <Button size="xs" variant="outline" disabled={savingFailover} onClick={() => generateFallback(true)}>{english ? "Replace fallback" : "替换回退"}</Button>
+                        <RouteTools targets={draft.targets} alias={draft.alias} providers={providers} aliases={aliases ?? []}
+                          onApply={changeTargets} onClone={cloneRoute} disabled={submitting || savingFailover} />
+                        <BatchTargets targets={draft.targets} providers={providers} apply={changeTargets} />
+                        {failoverPolicy && <RouteChain alias={modelName} targets={draft.targets} providers={providers} aliases={previewAliases} fallbacksText={ruleText} policy={failoverPolicy} />}
+                        {previousTargets && <Button variant="ghost" size="xs" onClick={() => {setDraft({ ...draft, targets: previousTargets }); setPreviousTargets(null)}}><RotateCcw/>{english ? "Undo targets" : "撤销目标修改"}</Button>}
                       </div>
-                      <AliasForm
-                        draft={draft}
-                        providers={providers}
-                        onChange={(patch) => setDraft((d) => ({ ...d, ...patch }))}
-                      />
+                      <fieldset disabled={submitting || savingFailover} className="min-w-0">
+                        <AliasForm
+                          draft={draft} stats={stats} copy={copyTargets} providers={providers}
+                          onChange={patch => {
+                            if (patch.targets && patch.targets !== draft.targets) setPreviousTargets(draft.targets)
+                            if (patch.alias !== undefined && !ruleDirty) setLocalRule(null)
+                            setDraft(d => ({ ...d, ...patch }))
+                          }}
+                        />
+                        {failoverPolicy && <InlineFallback key={`${editTarget?.id ?? 'new'}-${creatingAlias}`} alias={modelName} providers={providers} targets={draft.targets} aliases={aliases ?? []}
+                          text={ruleText} saved={savedText} change={text => {setLocalRule(text === savedText ? null : {model:localRule?.model || modelName, text});setRuleMessage("")}}
+                          save={saveInlineRule} stale={!sameAlias || targetChanged} busy={submitting || savingFailover || sharedDirty}
+                          message={sharedDirty ? (english ? "Save or reset the changes under Fallback first." : "请先保存或还原回退策略页的更改。") : ruleMessage} />}
+                        {failoverPolicy && <p className="mt-3 flex flex-wrap items-center gap-1 text-xs text-muted-foreground">
+                          {t("routes.failoverGlobalTitle")} · {failoverPolicy.enabled ? `${t("routes.failoverRetryAttempts")} ${failoverPolicy.retryAttempts} · ${t("routes.failoverMaxFallbackAttempts")} ${failoverPolicy.maxFallbackAttempts}` : t("common.disabled")}
+                          <RouteInfo topic="global" label={t("routes.failoverGlobalTitle")} />
+                        </p>}
+                      </fieldset>
                       {submitError ? (
                         <p className="mt-4 text-sm text-destructive">{submitError}</p>
                       ) : null}
@@ -1684,10 +1665,10 @@ ${fallbacksText}`)) return
                         className="ml-auto"
                         size="sm"
                         onClick={handleSubmit}
-                        disabled={submitting}
+                        disabled={submitting || savingFailover}
                       >
                         {submitting ? <Loader2 data-icon="inline-start" className="animate-spin" /> : <Save data-icon="inline-start" />}
-                        {submitting ? t("common.saving") : t("common.save")}
+                        {submitting ? t("common.saving") : (english ? "Save route" : "保存路由")}
                       </Button>
                     </div>
                   </>

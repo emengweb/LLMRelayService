@@ -22,6 +22,7 @@ import { initializeTokenEstimator } from './token-estimator';
 import { applyCorsHeaders, createCorsPreflightResponse, withCorsHeaders } from './cors';
 import { getGatewayTimeoutSettings, selectUpstreamFirstByteTimeoutMs } from './gateway-timeouts';
 import { getCustomModelFallbackModels, getGatewayFailoverPolicy } from './gateway-failover';
+import { orderFallbackRoutes } from './route-order';
 import { decideFailure, inspectResponse, cooldownRemaining, withRetrySlot, noteCooldown, waitForDelay, type RelayDecision, type RelayFailure } from './relay-resilience';
 import {
   convertResponsesRequestToChatCompletions,
@@ -536,14 +537,7 @@ async function handleProxyRequest(c: any): Promise<Response> {
       : failoverPolicy.modelFallbackMode === 'same_model'
         ? routeCandidates
         : [];
-    const routes = [...virtualRouteFallbackCandidates, ...customRoutes, ...sitePolicyRoutes];
-    const seenRouteKeys = new Set([routeKey(initialRoute)]);
-    return routes.filter((candidate) => {
-      const candidateKey = routeKey(candidate);
-      if (seenRouteKeys.has(candidateKey)) return false;
-      seenRouteKeys.add(candidateKey);
-      return true;
-    });
+    return orderFallbackRoutes(initialRoute, virtualRouteFallbackCandidates, customRoutes, sitePolicyRoutes, routeKey);
   };
 
   const saveRequestLogForAttempt = (attempt: {
