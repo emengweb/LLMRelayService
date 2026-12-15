@@ -327,9 +327,10 @@ function RankingDialog({
   const [rule, setRule] = useState(() => {
     const first = source[0]
     const channel = first && findProvider(providers, first.provider)
-    return (
-      view?.rule ?? defaultRule(first?.model || "", channel?.type ?? "openai")
-    )
+    const protocol = channel?.type ?? providers.find(
+      (p) => p.enabled && p.routingVisibility !== "explicit_only"
+    )?.type
+    return view?.rule ?? defaultRule(first?.model || "", protocol ?? "openai")
   })
   const [tab, setTab] = useState("setup")
   const previewSection = useRef<HTMLElement>(null)
