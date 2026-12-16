@@ -328,7 +328,7 @@ Enable recovery and smart failover under Routing → Failover. Smart decisions p
 
 Individual categories inherit this setting unless explicitly assigned an action or set to “Inherit system policy”, which bypasses the common default. Triggers and matching custom rules still apply. To retry only quota and rate limits across channels, set those two categories to Retry and set same-channel retries to 1.
 
-Quota exhaustion and HTTP 429 normally cool down the channel/model pair in smart mode. For a multi-account upstream such as Sub2API, enable **Account pool retry** per channel (off by default) to try the same channel/model once before switching on eligible failures. Retry-After, cancellation and attempt/time limits still apply. Account selection is up to the upstream; success is not guaranteed. Pool retries do not stack with regular retries. An explicit return, disabled recovery or disabled rate limit trigger prevents the corresponding retry.
+Quota exhaustion and HTTP 429 normally cool down the channel/model pair in smart mode. For a multi-account upstream such as Sub2API, enable **Account pool retry** per channel (off by default) to try the same channel/model once before switching on eligible failures. Retries use local timing regardless of Retry-After. Cancellation and attempt/time limits still apply. Account selection is up to the upstream; success is not guaranteed. Pool retries do not stack with regular retries. An explicit return, disabled recovery or disabled rate limit trigger prevents the corresponding retry.
 
 
 *   **Monitor**: Real-time TTFT metrics, cache hit rate distribution, token trends, and traffic share by provider.

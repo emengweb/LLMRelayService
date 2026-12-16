@@ -57,10 +57,13 @@ describe('gateway failover policy', () => {
     }
   });
 
-  it('waits for transient failures only, respecting Retry-After and individual overrides', () => {
+  it('waits for transient failures only, using local backoff and respecting individual overrides', () => {
     const p = normalizeGatewayFailoverPolicy({ smartFailover: true, smartBudgetMode: 'request',
       smartChannelRetries: 30, defaultErrorAction: 'wait', errorActions: { status_429: 'system' } });
-    expect(decideFailure(p, { kind: 'capacity', retryAfterMs: 30000 }, 12)).toMatchObject({ action: 'retry', delayMs: 30000 });
+    const retry = decideFailure(p, { kind: 'capacity', retryAfterMs: 30000 }, 12);
+    expect(retry.action).toBe('retry');
+    expect(retry.delayMs).toBeGreaterThanOrEqual(13500);
+    expect(retry.delayMs).toBeLessThanOrEqual(15000);
     expect(decideFailure(p, { kind: 'capacity' }, 29).delayMs).toBeLessThanOrEqual(15000);
     expect(decideFailure(p, { kind: 'capacity' }, 30).action).toBe('switch');
     for (const kind of ['quota', 'model_unavailable', 'upstream_auth', 'status_429']) {

@@ -239,14 +239,19 @@ describe('relay failover decisions', () => {
     expect(decideFailure(policy(), unknown.failure!, 0).action).toBe('return');
   });
 
-  it('honors Retry-After seconds and HTTP dates, and chooses a brief exponential delay for network errors', async () => {
+  it('uses Retry-After dates only for cooldown and keeps retry timing local', async () => {
     const date = new Date(Date.now() + 10_000).toUTCString();
     const retryPolicy = policy({ retryAttempts: 3, errorActions: { status_429: 'retry' } });
     const upstream = new Response(null, { status: 429, headers: { 'retry-after': date } });
     const { failure } = await inspectResponse(upstream, retryPolicy, signal);
     expect(failure?.retryAfterMs).toBeGreaterThan(8_000);
     expect(failure?.retryAfterMs).toBeLessThanOrEqual(10_000);
-    expect(decideFailure(retryPolicy, failure!, 0).delayMs).toBeGreaterThanOrEqual(failure!.retryAfterMs!);
+    expect(decideFailure(policy(), failure!, 0).cooldownMs).toBe(failure!.retryAfterMs!);
+    const retry = decideFailure(retryPolicy, failure!, 0);
+    expect(retry.action).toBe('retry');
+    expect(retry.delayMs).toBeGreaterThanOrEqual(50);
+    expect(retry.delayMs).toBeLessThanOrEqual(100);
+    expect(decideFailure(retryPolicy, failure!, 0, true).delayMs).toBe(0);
     const network = { kind: 'network_error' };
     const first = decideFailure(retryPolicy, network, 0);
     const later = decideFailure(retryPolicy, network, 2);

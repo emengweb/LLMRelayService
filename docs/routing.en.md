@@ -88,7 +88,7 @@ Open Routes → Failover → Global fallback → Smart failover → Retry accoun
 - Inherit regular retries or override them with 0–100 extra same-target retries per channel. A new model on the same channel gets its initial call but does not replenish that channel’s retry allowance.
 - Set 0–125 extra requests per client request. The initial dispatch is free of this count. Every retry, pool retry, model fallback or channel switch consumes one. Zero prevents even pool retries.
 - For a single overloaded channel, choose **Prefer waiting for recovery** and set both counts to 10 for up to 11 calls. Capacity and temporary rate limits retry. Quota, missing models and authentication failures keep system actions. Triggers, custom rules and per-category overrides still apply. Pool retry can switch away after a second 429.
-- In this mode delays double from 1000 ms up to 15000 ms with slight jitter. Advanced settings allow 100–60000 ms; the maximum must not be smaller than the initial delay. A longer `Retry-After` wins. The total deadline includes waits and queueing. Never replay committed output or retry non-idempotent work.
+- In this mode delays double from 1000 ms up to 15000 ms with slight jitter. Advanced settings allow 100–60000 ms; the maximum must not be smaller than the initial delay. Retries ignore upstream `Retry-After`; only cooldowns use that header. The total deadline includes waits and queueing. Never replay committed output or retry non-idempotent work.
 
 Example `PATCH /api/v1/settings/failover`: `{"enabled":true,"smartFailover":true,"smartBudgetMode":"request","smartChannelRetries":10,"maxTotalAttempts":11,"defaultErrorAction":"wait","retryInitialMs":1000,"retryMaxMs":15000}`. The wire field `maxTotalAttempts` includes the first request, so it is one higher than the UI retry count. Set `smartChannelRetries` to `null` to inherit, or `smartBudgetMode` to `"legacy"` for the old accounting.
 
@@ -108,7 +108,7 @@ For example, a common default of Retry with authentication errors set to Inherit
 
 Open Channels, select an existing channel or create one, check **Account pool retry** below the upstream URL and save. `accountPoolRetry` defaults to `false`. The recovery master switch must be on, but smart mode is optional. Keep the HTTP 429 trigger enabled for rate limits.
 
-An eligible initial quota or rate limit error allows one more request on **the same channel and model**. Only the upstream can choose a different account. This can happen even when `retryAttempts=0`, but it does not stack with a previous regular retry. Retry-After, total attempts and time limits still apply. Cancellation, committed output, a return decision or a disabled corresponding trigger prevent replay.
+An eligible initial quota or rate limit error allows one more request on **the same channel and model**. Only the upstream can choose a different account. This can happen even when `retryAttempts=0`, but it does not stack with a previous regular retry. Pool retries follow local timing. Total attempt and time limits still apply. Cancellation, committed output, a return decision or a disabled corresponding trigger prevent replay.
 
 Pool retry runs before switching or cooling down. A repeated quota or rate limit error cools the channel/model and tries a backup if available and within budget. A different second error follows its policy without more regular retries on the same route. Leave pool retry off if you require strict per-category actions.
 

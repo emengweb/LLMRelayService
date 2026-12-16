@@ -8,7 +8,6 @@ import type { GatewayFailoverPolicy } from "../types"
 
 export type RetryDraft = {
   channel: string | null
-  off: boolean
   total: string
   initial: string
   maximum: string
@@ -16,7 +15,6 @@ export type RetryDraft = {
 
 export function retryDraft(policy: GatewayFailoverPolicy): RetryDraft {
   return {
-    off: policy.smartChannelRetries === 0,
     channel: policy.smartChannelRetries == null ? null : String(policy.smartChannelRetries),
     total: String((policy.maxTotalAttempts ?? 8) - 1),
     initial: String(policy.retryInitialMs ?? 1000),
@@ -52,15 +50,15 @@ export function SmartRetryFields({ draft, change, inherited, hasPool }: {
   const retries = Number(draft.channel ?? inherited)
   const total = Number(draft.total)
   const invalid = !parseRetryDraft(draft) || (draft.channel === null && !valid(inherited, 0, 5))
-  const mode = draft.channel === null ? "inherit" : draft.off ? "off" : "custom"
-  const numberInput = (field: Exclude<keyof RetryDraft, "off">, label: string, min: number, max: number) => (
+  const mode = draft.channel === null ? "inherit" : "custom"
+  const numberInput = (field: keyof RetryDraft, label: string, min: number, max: number) => (
     <Input id={`${id}-${field}`} aria-label={label} inputMode="numeric" className="min-w-0 tabular-nums"
       value={draft[field] ?? ""} aria-invalid={!valid(draft[field] ?? "", min, max)}
       onChange={event => change({ [field]: event.target.value })} />
   )
   return (
     <div className="flex min-w-0 flex-col gap-2">
-      <div className="grid min-w-0 gap-3 sm:grid-cols-2">
+      <div className="grid min-w-0 grid-cols-1 gap-3">
         <div className="flex min-w-0 flex-col gap-1.5">
           <div className="flex items-center gap-1">
             <Label htmlFor={`${id}-mode`}>{channelLabel}</Label>
@@ -68,16 +66,15 @@ export function SmartRetryFields({ draft, change, inherited, hasPool }: {
               ? "每个渠道的原地重试次数，不含首发。同一渠道换模型不重置额度。自定义值只在智能模式生效，覆盖单路由重试次数。"
               : "Extra same-target retries per channel, shared across its models. A custom value overrides ordinary retries only in smart mode."} />
           </div>
-          <Select value={mode} onValueChange={value => change({ off: value === "off", channel: value === "inherit" ? null : value === "off" ? "0" : String(Math.max(1, Number(inherited) || 1)) })}>
+          <Select value={mode} onValueChange={value => change({ channel: value === "inherit" ? null : inherited })}>
             <SelectTrigger id={`${id}-mode`} className="w-full"><SelectValue /></SelectTrigger>
             <SelectContent><SelectGroup>
               <SelectItem value="inherit">{zh ? `继承单路由设置（${inherited || "—"}）` : `Inherit (${inherited || "—"})`}</SelectItem>
-              <SelectItem value="off">{zh ? "不重试（0）" : "No retries (0)"}</SelectItem>
               <SelectItem value="custom">{zh ? "自定义次数" : "Custom retries"}</SelectItem>
             </SelectGroup></SelectContent>
           </Select>
           {mode === "custom" && numberInput("channel", channelLabel, 0, 100)}
-          <p className="text-xs text-muted-foreground">{zh ? "0–100 次，0 不原地重试。" : "0–100. Zero skips regular retries."}</p>
+          <p className="text-xs text-muted-foreground">{zh ? "0–100 次，输入 0 可关闭普通原地重试。" : "0–100. Zero skips regular retries."}</p>
         </div>
         <div className="flex min-w-0 flex-col gap-1.5">
           <div className="flex items-center gap-1">
@@ -108,7 +105,7 @@ export function SmartRetryFields({ draft, change, inherited, hasPool }: {
             </div>
           })}
         </div>
-        <p className="text-muted-foreground">{zh ? "100–60000 毫秒。等待时间逐次翻倍并略有随机变化，Retry-After 更长时按上游要求等待。" : "100–60000 ms. Delay doubles with jitter. A longer Retry-After takes precedence."}</p>
+        <p className="text-muted-foreground">{zh ? "100–60000 毫秒。等待时间逐次翻倍并略有随机变化，不受上游 Retry-After 影响。" : "100–60000 ms. Delay doubles with jitter. Upstream Retry-After does not affect retry timing."}</p>
       </details>
     </div>
   )

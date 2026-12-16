@@ -118,12 +118,13 @@ export function usesRequestBudget(policy: GatewayFailoverPolicy): boolean {
   return policy.smartFailover && policy.smartBudgetMode === 'request';
 }
 
-function retryDelay(policy: GatewayFailoverPolicy, index: number, retryAfter: number): number {
+// Retry-After affects cooldowns only; retries follow the local backoff schedule.
+function retryDelay(policy: GatewayFailoverPolicy, index: number): number {
   const adaptive = usesRequestBudget(policy) || (policy.smartFailover && policy.defaultErrorAction === 'wait');
   const base = adaptive ? policy.retryInitialMs : 100;
   const cap = adaptive ? policy.retryMaxMs : 2_000;
   const jitter = adaptive ? 0.9 + 0.1 * Math.random() : 0.5 + 0.5 * Math.random();
-  return Math.max(retryAfter, Math.ceil(Math.min(cap, base * 2 ** index) * jitter));
+  return Math.ceil(Math.min(cap, base * 2 ** index) * jitter);
 }
 
 export function decideFailure(
@@ -158,10 +159,9 @@ export function decideFailure(
   if (accountPoolRetry && isAccountPoolFailure(failure)) {
     if (override === 'return' || statusTriggerDisabled) return stop;
     // An ordinary retry already spent this route's chance to try another pool account.
-    const retryAfter = failure.retryAfterMs ?? 0;
-    const cooldownMs = Math.max(COOLDOWN_DEFAULT_MS, retryAfter);
+    const cooldownMs = Math.max(COOLDOWN_DEFAULT_MS, failure.retryAfterMs ?? 0);
     if (retryIndex === 0) {
-      const delayMs = requestBudget ? retryDelay(policy, retryIndex, retryAfter) : retryAfter;
+      const delayMs = requestBudget ? retryDelay(policy, retryIndex) : 0;
       return { ...stop, action: 'retry', delayMs, cooldownMs, accountPoolRetry: true };
     }
     return { ...stop, action: canSwitch ? 'switch' : 'return', cooldownMs };
@@ -186,12 +186,12 @@ export function decideFailure(
   // An explicit client error status inside an otherwise successful response is not enough to replay it.
   if ((kind === 'stream_error' || kind === 'invalid_response') && status != null && status >= 400 && !statusEnabled && !custom) return stop;
   const action = override ?? defaultActions.get(category) ?? (kind === 'status' ? 'retry' : 'return');
-  const retryAfter = Math.max(0, Math.min(MAX_RETRY_DELAY_MS, failure.retryAfterMs ?? 0));
   if (action === 'cooldown') {
+    const retryAfter = Math.min(MAX_RETRY_DELAY_MS, failure.retryAfterMs ?? 0);
     return { ...stop, action: canSwitch ? 'switch' : 'return', cooldownMs: Math.max(COOLDOWN_DEFAULT_MS, retryAfter) };
   }
   if (action === 'retry' && canRetry) {
-    return { ...stop, action: 'retry', delayMs: retryDelay(policy, retryIndex, retryAfter) };
+    return { ...stop, action: 'retry', delayMs: retryDelay(policy, retryIndex) };
   }
   if (action !== 'return' && canSwitch) return { ...stop, action: 'switch' };
   return stop;

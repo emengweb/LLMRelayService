@@ -123,8 +123,8 @@ describe('two-level recovery budgets', () => {
 
   it('waits for a single overloaded channel without needing a fallback', async () => {
     useProviders('wait-only');
-    loadFailoverPolicyForTest(policy);
-    replies.push(() => httpError(503, 'The model is overloaded.'), () => httpError(429));
+    loadFailoverPolicyForTest({ ...policy, totalTimeoutMs: 5000 });
+    replies.push(() => httpError(503, 'The model is overloaded.', { 'Retry-After': '30' }), () => httpError(429));
     expect((await request()).status).toBe(200);
     expect(calledChannels()).toEqual(['wait-only', 'wait-only', 'wait-only']);
   });
@@ -375,19 +375,16 @@ describe('account-pool retry', () => {
       [primary]: { ...provider(primary, 2), accountPoolRetry: true },
       [backup]: provider(backup, 1),
     });
-    loadFailoverPolicyForTest({ smartFailover, retryAttempts: 4, maxFallbackAttempts: 1 });
-    let limitedAt = 0;
-    let retriedAt = 0;
+    loadFailoverPolicyForTest({ smartFailover, retryAttempts: 4, maxFallbackAttempts: 1, totalTimeoutMs: 5000 });
     replies.push(
-      () => { limitedAt = performance.now(); return httpError(429, 'Limited', { 'Retry-After': '1' }); },
-      () => { retriedAt = performance.now(); return httpError(429, 'Still limited'); },
+      () => httpError(429, 'Limited', { 'Retry-After': '30' }),
+      () => httpError(429, 'Still limited'),
     );
 
     const response = await request();
     expect(response.status).toBe(200);
     await response.text();
     expect(calledChannels()).toEqual([primary, primary, backup]);
-    expect(retriedAt - limitedAt).toBeGreaterThanOrEqual(990);
 
     const next = await request();
     await next.text();
@@ -446,10 +443,10 @@ describe('account-pool retry', () => {
     expect(calledChannels()).toEqual(['primary', channel]);
   });
 
-  it.each([false, true])('stops waiting on Retry-After without sending another request (client cancels=%s)', async (canceled) => {
+  it.each([false, true])('stops during local pool backoff without sending another request (client cancels=%s)', async (canceled) => {
     const channel = `pool-delay-${canceled}`;
     loadProviderConfigsForTest({ [channel]: { ...provider(channel, 1), accountPoolRetry: true } });
-    loadFailoverPolicyForTest({ smartFailover: false, retryAttempts: 0, totalTimeoutMs: 500 });
+    loadFailoverPolicyForTest({ smartFailover: true, smartBudgetMode: 'request', retryAttempts: 0, totalTimeoutMs: 500 });
     replies.push(() => canceled
       ? Response.json({ error: { code: 'insufficient_quota' } }, { status: 429, headers: { 'Retry-After': '2' } })
       : httpError(429, 'Limited', { 'Retry-After': '2' }));
@@ -465,7 +462,8 @@ describe('account-pool retry', () => {
       const response = await request({ signal: controller.signal });
       expect(response.status).toBe(canceled ? 499 : 504);
       await response.text();
-      expect(waiting).toHaveBeenCalledWith(2_000, expect.any(AbortSignal));
+      expect(waiting.mock.calls[0]?.[0]).toBeGreaterThanOrEqual(900);
+      expect(waiting.mock.calls[0]?.[0]).toBeLessThanOrEqual(1000);
       expect(calledChannels()).toEqual([channel]);
       if (canceled) {
         loadFailoverPolicyForTest({ enabled: false });
@@ -584,9 +582,9 @@ describe('smart relay before the first write', () => {
     }
   });
 
-  it('expires the total budget while waiting on Retry-After without making another request', async () => {
+  it('expires the total budget during local backoff without making another request', async () => {
     useProviders('delay-a', 'delay-b');
-    loadFailoverPolicyForTest({ smartFailover: true, totalTimeoutMs: 250, errorActions: { status_429: 'retry' } });
+    loadFailoverPolicyForTest({ smartFailover: true, smartBudgetMode: 'request', totalTimeoutMs: 250, errorActions: { status_429: 'retry' } });
     replies.push(() => httpError(429, 'Rate limited', { 'Retry-After': '2' }));
 
     const response = await request();
