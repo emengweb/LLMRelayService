@@ -363,18 +363,21 @@ function AliasForm({
                 <div className="grid min-w-0 gap-2 sm:grid-cols-2 [&_[data-slot=select-trigger]]:w-full [&_[data-slot=select-trigger]]:min-w-0 [&_[data-slot=select-value]]:truncate">
                 <Select value={selectedProvider ? getProviderRef(selectedProvider) : target.provider} onValueChange={(value) => updateTarget(target.id, { provider: value, model: "" })}>
                   <SelectTrigger>
-                    <SelectValue placeholder={t("routes.selectProvider")} />
+                    <SelectValue placeholder={t("routes.selectProvider")}>{selectedProvider?.channelName}</SelectValue>
                   </SelectTrigger>
                   <SelectContent>
                     <SelectGroup>
                       {providers.map((p) => (
-                        <SelectItem key={p.providerUuid || p.channelName} value={p.providerUuid || p.channelName}>
-                          <span className="flex items-center gap-2">
+                        <SelectItem key={getProviderRef(p)} value={getProviderRef(p)} textValue={p.channelName}>
+                          <span className="grid min-w-0 max-w-[min(24rem,75vw)] gap-0.5">
+                          <span className="flex flex-wrap items-center gap-2 wrap-anywhere">
                             {p.channelName}
                             <Badge variant={p.routingVisibility === "explicit_only" ? "outline" : "secondary"} className="text-xs">
                               {p.routingVisibility === "explicit_only" ? t("routes.providerExplicitOnly") : t("routes.providerDirect")}
                             </Badge>
                             {!p.enabled && <Badge variant="secondary" className="text-xs">{t("common.disabled")}</Badge>}
+                          </span>
+                          {p.remark && <span className="text-xs whitespace-pre-line wrap-anywhere text-muted-foreground">{p.remark}</span>}
                           </span>
                         </SelectItem>
                       ))}
@@ -395,6 +398,7 @@ function AliasForm({
                 </Select>
                 </div>
                 {selectedProvider && <div className="mt-2 grid gap-0.5">
+                  {selectedProvider.remark && <span className="text-xs whitespace-pre-line wrap-anywhere text-muted-foreground">{selectedProvider.remark}</span>}
                   <span className="flex flex-wrap items-center gap-x-2 text-xs text-muted-foreground">
                     {selectedProvider.type === 'openai' ? 'OpenAI' : 'Anthropic'}
                     <ChannelStats provider={selectedProvider} stats={stats.get(selectedProvider.channelName)} />

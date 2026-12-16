@@ -73,3 +73,11 @@ test('cleanup suggests only proven overlaps and retains alias dependencies and e
   expect(updateRule(rules,'other','east:demo:v1')[0]).toEqual(rules[0]);
   expect(updateRule(rules,'fast','')).toEqual([]);
 });
+
+test('matches a channel by note but inserts only its actual name', () => {
+  const list = [{ ...providers[0]!, remark: '香港 · VIP' }];
+  const menu = complete('vip', 3, list, aliases);
+  expect(menu.items).toEqual([{kind:'channel',value:'north',detail:'香港 · VIP'}]);
+  expect(menu.pick(menu.items[0]!)).toEqual(['north:', 6]);
+  expect(complete('north:vip',9,list,aliases).items).toEqual([]);
+});

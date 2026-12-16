@@ -294,6 +294,7 @@ export type OpenAiResponsesMode = "native" | "chat_compat" | "disabled"
 export type RoutingVisibility = "direct" | "explicit_only"
 
 export type ProviderInfo = {
+  remark?: string
   channelName: string
   type: "anthropic" | "openai"
   targetBaseUrl: string
@@ -317,6 +318,7 @@ export type ConsoleProvidersPayload = {
 }
 
 export type ProviderMutationPayload = {
+  remark?: string | null
   channelName?: string
   type?: "anthropic" | "openai"
   targetBaseUrl?: string

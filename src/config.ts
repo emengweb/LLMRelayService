@@ -30,6 +30,7 @@ export interface VirtualRouteTarget {
 }
 
 export interface ConfigEntry {
+  remark?: string;
   type?: UpstreamType;
   targetBaseUrl: string;
   systemPrompt?: string;
@@ -83,6 +84,7 @@ export interface ProviderAuthInfo {
 }
 
 export interface ProviderInfo {
+  remark?: string;
   channelName: string;
   type: UpstreamType;
   targetBaseUrl: string;
@@ -106,6 +108,7 @@ export interface ProviderMutationAuthInput {
 }
 
 export interface ProviderMutationInput {
+  remark?: string | null;
   channelName?: string;
   type?: UpstreamType;
   targetBaseUrl?: string;
@@ -194,6 +197,7 @@ export function validateConfigEntries(entries: Record<string, RawConfigEntry>): 
     const type = normalizeProviderType(entry.type ?? 'openai');
     const targetBaseUrl = normalizeTargetBaseUrl(entry.targetBaseUrl);
     const systemPrompt = normalizeOptionalString(entry.systemPrompt);
+    const remark = normalizeRemark(entry.remark);
     const models = normalizeModels(entry.models);
     const priority = normalizePriority(entry.priority);
     const routingVisibility = normalizeRoutingVisibility(entry.routingVisibility);
@@ -207,6 +211,7 @@ export function validateConfigEntries(entries: Record<string, RawConfigEntry>): 
     const normalizedExtraFields = mergeResponsesModeIntoExtraFields(extraFields, responsesMode, type);
 
     configs[channelName] = {
+      ...(remark ? { remark } : {}),
       type,
       targetBaseUrl,
       ...(systemPrompt ? { systemPrompt } : {}),
@@ -468,6 +473,7 @@ function buildProviderInfo(
     autoSyncModels: entry.autoSyncModels === true,
     claudeCodeCompat: entry.claudeCodeCompat === true,
     accountPoolRetry: entry.accountPoolRetry === true,
+    ...(entry.remark ? { remark: entry.remark } : {}),
   };
 }
 
@@ -478,6 +484,12 @@ export function getProviderInfo(
   const entry = getConfigs()[channelName];
   if (!entry) return null;
   return buildProviderInfo(channelName, entry, options?.includeAuthValue ?? false);
+}
+
+function normalizeRemark(value: unknown): string | undefined {
+  if (value == null) return undefined;
+  if (typeof value !== 'string' || value.length > 500) throw new Error('remark 必须是 500 字符以内的字符串');
+  return value.trim() || undefined;
 }
 
 function normalizeOptionalString(value: unknown): string | undefined {
@@ -707,6 +719,8 @@ function buildNormalizedEntry(payload: ProviderMutationInput, existingEntry?: Co
     routingVisibility,
   };
 
+  const remark = payload.remark === undefined ? existingEntry?.remark : normalizeRemark(payload.remark);
+  if (remark) normalized.remark = remark;
   if (systemPrompt) normalized.systemPrompt = systemPrompt;
   if (auth) normalized.auth = auth;
   if (responsesMode) normalized.responsesMode = responsesMode;

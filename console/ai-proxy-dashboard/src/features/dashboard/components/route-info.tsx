@@ -52,7 +52,7 @@ export function InfoHint({ label, description }: { label: string; description: s
         </button>
       </PopoverTrigger>
       <PopoverContent side="top" align="center" collisionPadding={12} sideOffset={5}
-        className="w-72 max-w-[calc(100vw-24px)] space-y-1 p-3 text-left text-xs leading-relaxed shadow-md"
+        className="w-72 max-w-[calc(100vw-24px)] gap-1 p-3 text-left text-xs leading-relaxed shadow-md"
         aria-label={label} onOpenAutoFocus={e => e.preventDefault()} onCloseAutoFocus={e => e.preventDefault()}
         onPointerEnter={show} onPointerLeave={leave} onEscapeKeyDown={dismiss} onInteractOutside={e => {
           if (!(e.target as Element).closest('button[aria-haspopup="dialog"]')) dismiss()

@@ -285,6 +285,7 @@ function QuickAdd({ providers, targets, onApply, disabled, prices }: Props) {
                         <strong className="font-medium">
                           {channel.channelName}
                         </strong>
+                        {channel.remark && <span className="text-xs text-muted-foreground">{channel.remark}</span>}
                         {target.model}
                       </span>
                       <span className="text-muted-foreground">

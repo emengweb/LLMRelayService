@@ -32,8 +32,10 @@ interface ConfigEntry {
   autoSyncModels?: boolean;
   claudeCodeCompat?: boolean;
   accountPoolRetry?: boolean;
+  remark?: string;
 }
 
+const REMARK_KEY = '_llmRelayRemark';
 const ACCOUNT_POOL_RETRY_KEY = '_llmRelayAccountPoolRetry';
 const db = createDbClient();
 const storeReady = Promise.resolve();
@@ -85,8 +87,8 @@ function rowToConfigEntry(row: typeof consoleProviders.$inferSelect): ConfigEntr
         value: row.authValue,
       };
 
-  // Keep the flag in the existing per-channel JSON column without exposing it as an extra field.
-  const { [ACCOUNT_POOL_RETRY_KEY]: accountPoolRetry, ...extraFields } = (JSON.parse(row.extraFieldsJson?.trim() || '{}') ?? {}) as Record<string, unknown>;
+  // Keep console metadata in the channel JSON column, separate from upstream extra fields.
+  const { [ACCOUNT_POOL_RETRY_KEY]: accountPoolRetry, [REMARK_KEY]: remark, ...extraFields } = (JSON.parse(row.extraFieldsJson?.trim() || '{}') ?? {}) as Record<string, unknown>;
 
   return {
     type: providerType,
@@ -98,6 +100,7 @@ function rowToConfigEntry(row: typeof consoleProviders.$inferSelect): ConfigEntr
     ...(auth ? { auth } : {}),
     ...(row.enabled === 0 ? { enabled: false } : {}),
     ...(Object.keys(extraFields).length > 0 ? { extraFields } : {}),
+    ...(typeof remark === 'string' && remark ? { remark } : {}),
     ...(accountPoolRetry === true ? { accountPoolRetry: true } : {}),
     providerUuid: row.providerUuid || '',
     ...(row.autoSyncModels === 1 ? { autoSyncModels: true } : {}),
@@ -107,6 +110,8 @@ function rowToConfigEntry(row: typeof consoleProviders.$inferSelect): ConfigEntr
 
 function serializeExtraFields(entry: ConfigEntry): string {
   const extraFields = { ...entry.extraFields };
+  if (entry.remark) extraFields[REMARK_KEY] = entry.remark;
+  else delete extraFields[REMARK_KEY];
   if (entry.accountPoolRetry === true) extraFields[ACCOUNT_POOL_RETRY_KEY] = true;
   else delete extraFields[ACCOUNT_POOL_RETRY_KEY];
   return Object.keys(extraFields).length > 0 ? JSON.stringify(extraFields) : '';

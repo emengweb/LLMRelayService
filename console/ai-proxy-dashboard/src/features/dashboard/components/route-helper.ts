@@ -1,4 +1,4 @@
-export type Channel = { channelName: string; providerUuid?: string | null; enabled: boolean; models: {model: string}[] }
+export type Channel = { channelName: string; remark?: string; providerUuid?: string | null; enabled: boolean; models: {model: string}[] }
 export type Target = { provider: string; model: string }
 
 // Match the gateway's UUID-first lookup even if a legacy channel name looks like a UUID.
@@ -75,13 +75,15 @@ export function complete(value: string, pos: number, channels: Channel[], aliase
       if (!targets.length) continue
       items.push({ kind: 'alias', value: alias.alias, detail: targets[0] + (targets.length > 1 ? ` +${targets.length - 1}` : '') })
     }
-    for (const c of channels) if (c.enabled) items.push({ kind: 'channel', value: c.channelName })
+    for (const c of channels) if (c.enabled) items.push({ kind: 'channel', value: c.channelName, detail: c.remark })
   }
   const score = (item: Suggestion) => {
     const text = item.value.toLowerCase()
     return text === query ? 0 : text.startsWith(query) ? 1 : 2
   }
-  const matches = items.filter(item => item.value.toLowerCase().includes(query)).sort((a,b) => score(a) - score(b))
+  const matches = items.filter(item => item.value.toLowerCase().includes(query)
+    || (item.kind === 'channel' && item.detail?.toLowerCase().includes(query)))
+    .sort((a,b) => score(a) - score(b))
   // Keep both entry points visible even when there are many aliases.
   if (!query && colon < 0 && matches[3]?.kind === 'alias') {
     const firstChannel = matches.findIndex(item => item.kind === 'channel')

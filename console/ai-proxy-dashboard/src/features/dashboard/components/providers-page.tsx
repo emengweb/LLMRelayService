@@ -219,6 +219,7 @@ type ProviderFormState = {
   clearAuth: boolean
   extraFieldsJson: string
   autoSyncModels: boolean
+  remark: string
   accountPoolRetry: boolean
   claudeCodeCompat: boolean
   models: ModelRowState[]
@@ -276,6 +277,7 @@ function createFormState(provider?: ProviderInfo): ProviderFormState {
         : ""
     })(),
     autoSyncModels: provider?.autoSyncModels ?? false,
+    remark: provider?.remark ?? "",
     accountPoolRetry: provider?.accountPoolRetry ?? false,
     claudeCodeCompat: provider?.claudeCodeCompat ?? false,
     models: provider?.models.length
@@ -333,6 +335,7 @@ function buildProviderPayload(
     responsesMode: state.type === "openai" ? state.responsesMode : null,
     extraFields: parseExtraJson(state.extraFieldsJson),
     autoSyncModels: state.autoSyncModels,
+    remark: state.remark.trim() || null,
     accountPoolRetry: state.accountPoolRetry,
     // 服务端对非 anthropic 渠道会强制关掉，这里直接传状态即可。
     claudeCodeCompat: state.claudeCodeCompat,
@@ -677,6 +680,7 @@ export function ProvidersPage({
     return list.filter((provider) => {
       const matchesSearch = !query || [
         provider.channelName,
+        provider.remark ?? "",
         provider.targetBaseUrl,
         provider.type,
         provider.routingVisibility,
@@ -908,6 +912,7 @@ export function ProvidersPage({
         responsesMode: p.responsesMode,
         extraFields: p.extraFields,
         autoSyncModels: p.autoSyncModels,
+        remark: p.remark,
         accountPoolRetry: p.accountPoolRetry ?? false,
         claudeCodeCompat: p.claudeCodeCompat,
       })),
@@ -922,6 +927,17 @@ export function ProvidersPage({
     setConfigError("")
     setConfigDialogOpen(true)
   }
+
+  const renderRemark = (id: string) => (
+    <Field>
+      <FieldLabel htmlFor={id}>{en ? "Channel notes" : "渠道备注"}</FieldLabel>
+      <Textarea id={id} rows={2} maxLength={500} className="min-h-16 resize-y"
+        placeholder={en ? "Group, region or intended use (optional)" : "例如：香港节点 · 标准组 · 编程备用（可选）"}
+        value={formState.remark}
+        onChange={event => setFormState(current => ({ ...current, remark: event.target.value }))} />
+      <FieldDescription>{en ? "Visible in channel menus and exports. Do not include secrets." : "选择渠道时可见，随配置导出。请勿填写密钥等敏感信息。"}</FieldDescription>
+    </Field>
+  )
 
   const renderAccountPoolRetry = (id: string) => (
     <div className="flex items-center gap-2 rounded-[10px] border border-input bg-muted/30 px-3 py-2">
@@ -1061,6 +1077,7 @@ export function ProvidersPage({
                 />
                 <FieldDescription>{t("providers.channelNameHint", { name: formState.channelName || "channel-name" })}</FieldDescription>
               </Field>
+              {renderRemark("pane-channel-remark")}
 
               <div className="grid gap-4 sm:grid-cols-2">
                 <Field>
@@ -1412,7 +1429,7 @@ export function ProvidersPage({
                   <Input
                     value={searchQuery}
                     onChange={(event) => setSearchQuery(event.target.value)}
-                    placeholder="搜索渠道、URL、模型..."
+                    placeholder={en ? "Search channels, notes, URLs, models…" : "搜索渠道、备注、URL、模型…"}
                     className="h-8 bg-card pl-8 text-xs"
                   />
                 </div>
@@ -1505,6 +1522,7 @@ export function ProvidersPage({
                             ) : null}
                             <span className="ml-auto font-mono text-[11px] text-muted-foreground">priority {provider.priority}</span>
                           </div>
+                          {provider.remark && <div className="mt-1 line-clamp-2 text-xs wrap-anywhere text-muted-foreground" title={provider.remark}>{provider.remark}</div>}
                           <div className="mt-1.5 break-all font-mono text-[11px] text-muted-foreground">{provider.targetBaseUrl}</div>
                           {provider.models.length ? (
                             <div className="mt-2 flex flex-wrap gap-1.5">
@@ -1638,6 +1656,7 @@ export function ProvidersPage({
                   onChange={(event) => setFormState((current) => ({ ...current, channelName: event.target.value }))}
                 />
               </Field>
+              {renderRemark("create-channel-remark")}
 
               <div className="grid gap-4 sm:grid-cols-2">
                 <Field>
@@ -2073,6 +2092,7 @@ export function ProvidersPage({
                         auth: p.auth ?? null,
                         // 导出里带了启用状态，导入时别把禁用渠道又打开。
                         enabled: p.enabled !== false,
+                        remark: p.remark,
                         accountPoolRetry: p.accountPoolRetry === true,
                       }
                       await createProvider(payload)

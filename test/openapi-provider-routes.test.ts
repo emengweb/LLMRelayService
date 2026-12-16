@@ -90,6 +90,29 @@ describe('openapi provider routes', () => {
     expect(updatedBody.data.priority).toBe(7);
   });
 
+  it('persists channel remarks independently of request fields and supports clearing them', async () => {
+    const path = `/providers/${CHANNEL}`;
+    const patch = (body: unknown) => call(path, { method: 'PATCH', body });
+    const created = await call('/providers', { method: 'POST', body: {
+      channelName: CHANNEL, targetBaseUrl: 'https://example.invalid/v1', models: ['demo'],
+      remark: '  香港 · 标准组  ', accountPoolRetry: true, extraFields: { region: 'hk' },
+    } });
+    expect(created.status).toBe(201);
+    expect((await created.json()).data).toMatchObject({ remark: '香港 · 标准组', extraFields: { region: 'hk' } });
+    expect((await patch({ priority: 3, extraFields: null })).status).toBe(200);
+    resetProviderConfigCache();
+    const read = async () => (await (await call(path)).json()).data;
+    expect(await read()).toMatchObject({ remark: '香港 · 标准组', accountPoolRetry: true, extraFields: null });
+    expect((await patch({ remark: '备用' })).status).toBe(200);
+    expect((await patch({ remark: 42 })).status).toBe(400);
+    expect((await patch({ remark: 'x'.repeat(501) })).status).toBe(400);
+    resetProviderConfigCache();
+    expect((await read()).remark).toBe('备用');
+    expect((await patch({ remark: null })).status).toBe(200);
+    resetProviderConfigCache();
+    expect((await read()).remark).toBeUndefined();
+  });
+
   it('persists account-pool retry independently of other channel settings', async () => {
     const path = `/providers/${CHANNEL}`;
     const save = (body: unknown) => call(path, { method: 'PATCH', body });

@@ -197,8 +197,11 @@ function ChannelFilters({
   const channels = [
     ...new Set([...options, ...rule.exclude, ...(rule.pin ? [rule.pin] : [])]),
   ]
-  const name = (uuid: string) =>
-    findProvider(providers, uuid)?.channelName ?? uuid
+  const name = (uuid: string) => {
+    const provider = findProvider(providers, uuid)
+    if (!provider) return uuid
+    return provider.remark ? `${provider.channelName} · ${provider.remark}` : provider.channelName
+  }
   const pinLabel = text("固定首选", "Pin primary")
   return (
     <section className="grid gap-2 border-t pt-3">

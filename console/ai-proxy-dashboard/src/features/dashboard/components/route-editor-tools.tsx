@@ -1,9 +1,9 @@
-import { useEffect, useRef, useState } from "react"
+import { useEffect, useLayoutEffect, useRef, useState } from "react"
 import { useTranslation } from "react-i18next"
 import { ArrowDown, ArrowUp, ArrowDownToLine, ArrowUpToLine, Copy, Ellipsis, GripVertical, Trash2 } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle, DialogTrigger, DialogDescription } from "@/components/ui/dialog"
-import { DropdownMenu, DropdownMenuTrigger, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator } from "@/components/ui/dropdown-menu"
+import { DropdownMenu, DropdownMenuTrigger, DropdownMenuContent, DropdownMenuItem } from "@/components/ui/dropdown-menu"
 import { Textarea } from "@/components/ui/textarea"
 import type { ConsoleStatsBucket, ModelAlias, ProviderInfo } from "../types"
 import { attachMenu, findProvider, issues, merge, type Target } from "./route-helper"
@@ -60,6 +60,35 @@ export function RowActions({ index, count, move, copy, remove }: {
   const en = useEnglish()
   const [dragging, setDragging] = useState(false)
   const [to, setTo] = useState(index)
+  const toolbar = useRef<HTMLDivElement>(null)
+  const removeButton = useRef<HTMLButtonElement>(null)
+  const [slots, setSlots] = useState(2)
+  useLayoutEffect(() => {
+    const bar = toolbar.current
+    const button = removeButton.current
+    if (!bar || !button) return
+    const measure = () => {
+      const width = button.getBoundingClientRect().width
+      if (width) setSlots(Math.floor(bar.getBoundingClientRect().width / width))
+    }
+    const observer = new ResizeObserver(measure)
+    observer.observe(bar)
+    observer.observe(button)
+    measure()
+    return () => observer.disconnect()
+  }, [])
+  const actions = [
+    { label: en ? 'Copy target' : '复制此目标', icon: Copy, run: copy, disabled: false },
+    { label: en ? 'Move up' : '上移', icon: ArrowUp, run: () => move(index - 1), disabled: !index },
+    { label: en ? 'Move down' : '下移', icon: ArrowDown, run: () => move(index + 1), disabled: index === count - 1 },
+    { label: en ? 'Make primary' : '设为首选', icon: ArrowUpToLine, run: () => move(0), disabled: !index },
+    { label: en ? 'Move to bottom' : '移至底部', icon: ArrowDownToLine, run: () => move(count - 1), disabled: index === count - 1 },
+  ].filter(action => count > 1 || !action.disabled)
+  // Reserve delete first, and one overflow button only when necessary.
+  const visible = slots >= actions.length + 1 ? actions.length : Math.max(0, slots - 2)
+  const removeLabel = en ? 'Remove' : '移除'
+  const moreLabel = en ? 'More' : '更多'
+  const iconClass = 'size-11 lg:size-8'
   const destination = (el: HTMLElement, y: number) => {
     const rows = el.closest('[data-target-list]')?.querySelectorAll<HTMLElement>('[data-target-row]')
     if (!rows?.length) return index
@@ -78,18 +107,32 @@ export function RowActions({ index, count, move, copy, remove }: {
       {dragging && <span className="rounded bg-primary px-1 text-primary-foreground">→ {to+1}</span>}
     </button>
     <span className={index ? 'text-xs text-muted-foreground' : 'text-xs font-semibold text-primary'}>{index ? (en ? 'Backup' : '备用') : (en ? 'Primary' : '首选')}</span>
-    <DropdownMenu>
-      <DropdownMenuTrigger asChild><Button variant="ghost" size="icon-sm" className="ml-auto" aria-label={`${en ? 'Target actions' : '目标操作'} ${index+1}`}><Ellipsis/></Button></DropdownMenuTrigger>
-      <DropdownMenuContent align="end">
-        <DropdownMenuItem disabled={!index} onSelect={() => move(0)}><ArrowUpToLine/>{en ? 'Make primary' : '设为首选'}</DropdownMenuItem>
-        <DropdownMenuItem disabled={!index} onSelect={() => move(index-1)}><ArrowUp/>{en ? 'Move up' : '上移'}</DropdownMenuItem>
-        <DropdownMenuItem disabled={index===count-1} onSelect={() => move(index+1)}><ArrowDown/>{en ? 'Move down' : '下移'}</DropdownMenuItem>
-        <DropdownMenuItem disabled={index===count-1} onSelect={() => move(count-1)}><ArrowDownToLine/>{en ? 'Move to bottom' : '移至底部'}</DropdownMenuItem>
-        <DropdownMenuItem onSelect={copy}><Copy/>{en ? 'Copy target' : '复制此目标'}</DropdownMenuItem>
-        <DropdownMenuSeparator/>
-        <DropdownMenuItem disabled={count===1} className="text-destructive" onSelect={remove}><Trash2/>{en ? 'Remove' : '移除'}</DropdownMenuItem>
-      </DropdownMenuContent>
-    </DropdownMenu>
+    <div ref={toolbar} className="flex min-w-0 flex-1 items-center justify-end text-muted-foreground">
+      {actions.slice(0, visible).map(({ label, icon: Icon, run, disabled }) => (
+        <Button key={label} type="button" variant="ghost" size="icon-sm" className={iconClass}
+          title={label} aria-label={`${label} ${index + 1}`} disabled={disabled} onClick={run}>
+          <Icon />
+        </Button>
+      ))}
+      <Button ref={removeButton} type="button" variant="ghost" size="icon-sm"
+        className={`${iconClass} text-destructive hover:bg-destructive/10 hover:text-destructive`}
+        title={removeLabel} aria-label={`${removeLabel} ${index + 1}`} disabled={count === 1} onClick={remove}>
+        <Trash2 />
+      </Button>
+      {visible < actions.length && (
+        <DropdownMenu>
+          <DropdownMenuTrigger asChild>
+            <Button type="button" variant="ghost" size="icon-sm" className={iconClass}
+              title={moreLabel} aria-label={`${en ? 'Target actions' : '目标操作'} ${index + 1}`}><Ellipsis /></Button>
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="end">
+            {actions.slice(visible).map(({ label, icon: Icon, run, disabled }) => (
+              <DropdownMenuItem key={label} disabled={disabled} onSelect={run}><Icon />{label}</DropdownMenuItem>
+            ))}
+          </DropdownMenuContent>
+        </DropdownMenu>
+      )}
+    </div>
   </>
 }
 
