@@ -193,6 +193,28 @@ describe('channel billing compatibility', () => {
     }
   });
 
+  test('charges the final manual image fee once without usage, never for a failed call', async () => {
+    const quote = spyOn(channelPrices, 'getChannelQuote').mockReturnValue({ ...QUOTE, useForQuota: true });
+    try {
+      await upsertModelMetadataOverride(CHANNEL, MODEL, { modelKind: 'image', pricing: { perRequest: 0.08 } });
+      await withRequest(async (requestId, keyId) => {
+        const empty = { ...USAGE, input_tokens: 0, total_tokens: 0, model: '' };
+        await saveResponse(requestId, 502, empty);
+        expect((await getManagedApiKey(keyId))?.cost_used).toBe(0);
+        await saveResponse(requestId, 200, empty);
+        await saveResponse(requestId, 200, empty);
+        expect((await getConsoleRequest(requestId))?.record.response_usage).toMatchObject({
+          cost: 0.08, cost_pricing_source: 'manual', cost_pricing_rate: 1,
+        });
+        expect((await getConsoleUsageStats({ route: CHANNEL })).overview.total_cost).toBe(0.08);
+        expect((await getManagedApiKey(keyId))?.cost_used).toBe(0.08);
+      });
+    } finally {
+      quote.mockRestore();
+      await deleteModelMetadataOverride(CHANNEL, MODEL);
+    }
+  });
+
   test('prefers the final manual price for billing and preserves the model page manual marker', async () => {
     const quote = spyOn(channelPrices, 'getChannelQuote').mockReturnValue({ ...QUOTE, useForQuota: true });
     const catalog = spyOn(modelCatalog, 'ensureModelCatalogLoaded').mockResolvedValue(undefined);

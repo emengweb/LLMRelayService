@@ -6,8 +6,8 @@
  * 响应包装。函数统一返回 { status, body }，由调用方决定怎么塞进各自的响应外壳。
  */
 import { ensureProviderConfigsLoaded, getChannelModels, getProviderConfig, type ModelInfo } from './config';
-import { ensureModelCatalogLoaded, lookupModelContext } from './model-catalog';
-import { getChannelQuote } from './channel-prices';
+import { ensureModelCatalogLoaded, lookupModelContext, resolveModelKind } from './model-catalog';
+import { getChannelQuote, getChannelRate } from './channel-prices';
 import { ensurePricingLoaded, getModelPricing } from './pricing';
 import { getModelOverrideKey, listModelMetadataOverrides, upsertModelMetadataOverride, type ModelMetadataOverride } from './model-metadata-overrides';
 import { fetchUpstreamModelIds } from './upstream-models';
@@ -36,11 +36,14 @@ function enrichModel(model: ModelInfo, override?: ModelMetadataOverride | null) 
 
   return {
     ...model,
+    modelKind: resolveModelKind(model.id, override?.modelKind),
+    channelRate: quote?.rate ?? getChannelRate(model.channelName),
     context,
     ...(pricing ? { pricing, pricingSource } : {}),
     ...(override
       ? {
           override: {
+            ...(override.modelKind ? { modelKind: override.modelKind } : {}),
             ...(override.context != null ? { context: override.context } : {}),
             ...(override.pricing ? { pricing: override.pricing } : {}),
             updatedAt: override.updatedAt,

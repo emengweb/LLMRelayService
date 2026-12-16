@@ -5,6 +5,7 @@ import { ensureProviderConfigsLoaded, getProviders } from './config';
 import { getModelAlias, listModelAliases } from './console-model-alias-store';
 import { listModelMetadataOverrides, getModelOverrideKey } from './model-metadata-overrides';
 import { getModelPricing, ensurePricingLoaded } from './pricing';
+import { resolveModelKind } from './model-catalog';
 import { routeHealth } from './reliability';
 import { getChannelQuote, priceSettings } from './channel-prices';
 import { channelState, reloadPrices, runPriceSchedule, type PriceDemand } from './price-sync';
@@ -79,6 +80,7 @@ export async function listPrices(windowMin: number): Promise<PriceData> {
         channel: p.channelName,
         uuid: state.uuid,
         model,
+        modelKind: resolveModelKind(model, override?.modelKind),
         type: p.type,
         priority: p.priority,
         enabled: p.enabled,

@@ -784,7 +784,25 @@ export function ChannelPriceSettings({
                 {en ? "Select a group to compare" : "手动选组后对比新旧价"}
               </span>
             </div>
-            {preview.url && <p className="font-mono text-[11px] break-all text-muted-foreground">{preview.url}</p>}
+            {!isJson && preview.url && (
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                <span className="min-w-0 font-mono text-[11px] break-all text-muted-foreground">{preview.url}</span>
+                <Button
+                  type="button"
+                  variant="link"
+                  size="xs"
+                  className="px-0"
+                  disabled={busyNow || url === preview.url}
+                  onClick={() => setUrl(preview.url)}
+                >
+                  {url === preview.url ? (
+                    <><Check data-icon="inline-start" />{en ? "URL added" : "已添加"}</>
+                  ) : (
+                    <><Link2 data-icon="inline-start" />{en ? "Use as price source URL" : "添加到价格源地址"}</>
+                  )}
+                </Button>
+              </div>
+            )}
             <Select
               value={groupId}
               disabled={busyNow}

@@ -17,6 +17,7 @@ export interface ModelPricing {
 }
 
 export interface ModelReasoningInfo {
+  imageOutput?: boolean;
   reasoning: boolean;
   levels?: string[];
 }

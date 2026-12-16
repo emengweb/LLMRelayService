@@ -43,12 +43,23 @@ export function connectionId(channel: string) {
     .digest('hex');
 }
 
-// Synchronous hot path. The stored price is always before the single group rate.
-export function getChannelQuote(channelName: string, model: string) {
+function channelRecord(channelName: string) {
   const provider = getProviderConfig(channelName);
   if (!provider) return;
   const record = priceRecords.get(provider.providerUuid || channelName);
   if (!record || record.base !== connectionId(channelName)) return;
+  return record;
+}
+
+export function getChannelRate(channelName: string) {
+  const record = channelRecord(channelName);
+  return record?.binding.rateOverride ?? record?.groupRate ?? 1;
+}
+
+// Synchronous hot path. The stored price is always before the single group rate.
+export function getChannelQuote(channelName: string, model: string) {
+  const record = channelRecord(channelName);
+  if (!record) return;
   const { rateOverride, useForCost, useForQuota } = record.binding;
   const rate = rateOverride ?? record.groupRate;
   const matched = Object.hasOwn(record.prices, model);

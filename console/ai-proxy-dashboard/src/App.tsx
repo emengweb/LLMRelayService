@@ -150,6 +150,8 @@ export function App() {
     }
   }
 
+  const scrollWithinPanes = route.page === "logs" || route.page === "providers"
+
   return (
     <div className="lrs-app-shell flex h-screen h-dvh flex-col overflow-hidden bg-card text-foreground">
       <NavBar
@@ -158,9 +160,9 @@ export function App() {
         logoutPending={logoutPending}
         onLogout={handleLogout}
       />
-      <main className={`lrs-content min-h-0 min-w-0 flex-1 ${route.page === "logs" ? "overflow-auto lg:overflow-hidden" : "overflow-auto"}`}>
+      <main className={`lrs-content min-h-0 min-w-0 flex-1 ${scrollWithinPanes ? "overflow-auto lg:overflow-hidden" : "overflow-auto"}`}>
         <div
-          className={`mx-auto flex min-w-0 ${route.page === "logs" ? "min-h-full lg:h-full" : "min-h-full"} max-w-[1540px] flex-col ${
+          className={`mx-auto flex min-w-0 ${scrollWithinPanes ? "min-h-full lg:h-full" : "min-h-full"} max-w-[1540px] flex-col ${
             activePage === "monitor" ? "" : "px-4 py-4 sm:px-5 sm:py-5 lg:px-8 lg:py-7"
           }`}
         >

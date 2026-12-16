@@ -3,6 +3,7 @@ import type { BunSQLiteDatabase } from 'drizzle-orm/bun-sqlite';
 import { getDbDriver } from './db/config';
 import { createDbClient } from './db/client';
 import { modelMetadataOverrides } from './db/schema';
+import type { ModelKind } from './model-catalog';
 import type { ModelPricing } from './catalog-db';
 
 const db = createDbClient();
@@ -11,6 +12,7 @@ const storeReady = Promise.resolve();
 export interface ModelMetadataOverride {
   channelName: string;
   modelId: string;
+  modelKind?: ModelKind;
   context?: number;
   pricing?: ModelPricing;
   createdAt: number;
@@ -18,27 +20,23 @@ export interface ModelMetadataOverride {
 }
 
 export interface ModelMetadataOverrideInput {
+  modelKind?: ModelKind | null;
   context?: number | null;
   pricing?: Partial<ModelPricing> | null;
 }
 
-function parsePricing(value: string | null): ModelPricing | undefined {
-  if (!value) return undefined;
+// Keep existing flat token quotes readable. A kind-only override has no price.
+function parseMetadata(value: string | null) {
+  if (!value) return {};
   try {
-    const parsed = JSON.parse(value) as Partial<ModelPricing>;
-    const input = normalizeOptionalPrice(parsed.input, 'pricing.input');
-    const output = normalizeOptionalPrice(parsed.output, 'pricing.output');
-    if (input == null || output == null) return undefined;
-    const cacheRead = normalizeOptionalPrice(parsed.cache_read, 'pricing.cache_read');
-    const cacheWrite = normalizeOptionalPrice(parsed.cache_write, 'pricing.cache_write');
+    const { modelKind, ...quote } = JSON.parse(value) as Partial<ModelPricing> & { modelKind?: ModelKind };
+    const pricing = normalizePricing(quote);
     return {
-      input,
-      output,
-      ...(cacheRead != null ? { cache_read: cacheRead } : {}),
-      ...(cacheWrite != null ? { cache_write: cacheWrite } : {}),
+      ...(modelKind === 'image' || modelKind === 'text' ? { modelKind } : {}),
+      ...(pricing ? { pricing } : {}),
     };
   } catch {
-    return undefined;
+    return {};
   }
 }
 
@@ -59,7 +57,7 @@ function rowToOverride(row: OverrideRow): ModelMetadataOverride {
     channelName: row.channelName,
     modelId: row.modelId,
     ...(row.contextWindow != null ? { context: row.contextWindow } : {}),
-    ...(parsePricing(row.pricingJson) ? { pricing: parsePricing(row.pricingJson) } : {}),
+    ...parseMetadata(row.pricingJson),
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
   };
@@ -93,6 +91,18 @@ function normalizeOptionalPrice(value: unknown, fieldName: string): number | und
 
 function normalizePricing(value: Partial<ModelPricing> | null | undefined): ModelPricing | undefined {
   if (value == null) return undefined;
+  if (typeof value !== 'object' || Array.isArray(value)) throw new Error('pricing 必须是对象');
+  if ('perRequest' in value) {
+    const fee = value.perRequest;
+    if (typeof fee !== 'number' || !Number.isFinite(fee) || fee < 0) {
+      throw new Error('pricing.perRequest 必须是非负数字');
+    }
+    // Also accept the canonical fixed quote returned by GET.
+    if ((value.input ?? 0) !== 0 || (value.output ?? 0) !== 0 || value.cache_read != null || value.cache_write != null) {
+      throw new Error('按次价格不能与 Token 价格同时设置');
+    }
+    return { input: 0, output: 0, perRequest: fee };
+  }
   const input = normalizeOptionalPrice(value.input, 'pricing.input');
   const output = normalizeOptionalPrice(value.output, 'pricing.output');
   const cacheRead = normalizeOptionalPrice(value.cache_read, 'pricing.cache_read');
@@ -150,10 +160,16 @@ export async function upsertModelMetadataOverride(
   await storeReady;
   const normalizedChannelName = normalizeRequiredString(channelName, 'channelName');
   const normalizedModelId = normalizeRequiredString(modelId, 'modelId');
-  const context = normalizeOptionalContext(input.context);
-  const pricing = normalizePricing(input.pricing);
+  if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('无效的模型设置');
+  const previous = input.modelKind === undefined || input.context === undefined || input.pricing === undefined
+    ? await getModelMetadataOverride(normalizedChannelName, normalizedModelId) : null;
+  const modelKind = input.modelKind === undefined ? previous?.modelKind : input.modelKind;
+  if (modelKind != null && modelKind !== 'image' && modelKind !== 'text') throw new Error('无效的模型类型');
+  const context = input.context === undefined ? previous?.context : normalizeOptionalContext(input.context);
+  const pricing = input.pricing === undefined ? previous?.pricing : normalizePricing(input.pricing);
+  const pricingJson = pricing || modelKind ? JSON.stringify({ ...pricing, modelKind: modelKind ?? undefined }) : null;
 
-  if (context == null && pricing == null) {
+  if (context == null && pricingJson == null) {
     await deleteModelMetadataOverride(normalizedChannelName, normalizedModelId);
     return null;
   }
@@ -166,7 +182,7 @@ export async function upsertModelMetadataOverride(
       INSERT INTO model_metadata_overrides
         (channel_name, model_id, context_window, pricing_json, created_at, updated_at)
       VALUES (${normalizedChannelName}, ${normalizedModelId}, ${context ?? null},
-              ${pricing ? JSON.stringify(pricing) : null}, ${now}, ${now})
+              ${pricingJson}, ${now}, ${now})
       ON CONFLICT(channel_name, model_id) DO UPDATE SET
         context_window = excluded.context_window, pricing_json = excluded.pricing_json,
         updated_at = excluded.updated_at
@@ -178,7 +194,7 @@ export async function upsertModelMetadataOverride(
       channelName: normalizedChannelName,
       modelId: normalizedModelId,
       contextWindow: context ?? null,
-      pricingJson: pricing ? JSON.stringify(pricing) : null,
+      pricingJson,
       createdAt: now,
       updatedAt: now,
     })
@@ -186,7 +202,7 @@ export async function upsertModelMetadataOverride(
       target: [modelMetadataOverrides.channelName, modelMetadataOverrides.modelId],
       set: {
         contextWindow: context ?? null,
-        pricingJson: pricing ? JSON.stringify(pricing) : null,
+        pricingJson,
         updatedAt: now,
       },
     })

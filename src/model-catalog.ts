@@ -47,6 +47,7 @@ const PROVIDER_RANK = new Map<string, number>(
 );
 
 interface ModelCandidate {
+  imageOutput?: boolean;
   providerId: string;
   context?: number;
   cost?: ModelPricing;
@@ -204,9 +205,12 @@ export function buildCatalogMapsFromModelsDev(data: unknown): {
       const context = parseModelContext(m.limit);
       const cost = parseModelCost(m.cost);
       const { reasoning, levels } = parseModelReasoning(m);
-      if (context == null && cost == null && reasoning === undefined && levels == null) continue;
+      const outputs = (m.modalities as { output?: unknown } | undefined)?.output;
+      const imageOutput = Array.isArray(outputs) && outputs.includes('image');
+      if (!imageOutput && context == null && cost == null && reasoning === undefined && levels == null) continue;
 
       const candidate: ModelCandidate = {
+        imageOutput,
         providerId,
         ...(context != null ? { context } : {}),
         ...(cost != null ? { cost } : {}),
@@ -251,10 +255,12 @@ export function buildCatalogMapsFromModelsDev(data: unknown): {
 
     const reasoning = best.reasoning ?? ranked.find((candidate) => candidate.reasoning !== undefined)?.reasoning;
     const levels = best.reasoningLevels ?? ranked.find((candidate) => candidate.reasoningLevels != null)?.reasoningLevels;
-    if (reasoning !== undefined || (levels != null && levels.length > 0)) {
+    const imageOutput = ranked.some((candidate) => candidate.imageOutput);
+    if (imageOutput || reasoning !== undefined || (levels != null && levels.length > 0)) {
       const isReasoning = reasoning ?? (levels != null && levels.length > 0);
       reasoningMap.set(modelId, {
         reasoning: isReasoning,
+        ...(imageOutput ? { imageOutput } : {}),
         levels: levels && levels.length > 0 ? levels : (isReasoning ? ['low', 'medium', 'high', 'xhigh', 'max'] : undefined),
       });
     }
@@ -358,6 +364,16 @@ export function lookupModelReasoning(modelId: string): ModelReasoningInfo {
     reasoning: false,
     levels: undefined,
   };
+}
+
+export type ModelKind = 'image' | 'text';
+
+// Vision input alone does not mean a model generates images.
+export function resolveModelKind(modelId: string, override?: ModelKind): ModelKind {
+  if (override) return override;
+  if (lookupModelReasoning(modelId).imageOutput) return 'image';
+  const name = modelId.split('/').pop()!;
+  return /^(?:gpt-image|chatgpt-image|dall[-_]?e|nano[-_ ]?banana|imagen|flux|stable-diffusion|seedream|gemini[-.\w]*[-_]image)(?:[-_. :]|$)/i.test(name) ? 'image' : 'text';
 }
 
 export function setReasoningCacheForTest(map: Map<string, ModelReasoningInfo> | null): void {

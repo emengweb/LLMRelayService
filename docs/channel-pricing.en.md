@@ -2,7 +2,7 @@
 
 [README](../README.en.md) · [中文](channel-pricing.md) · [Routing](routing.en.md)
 
-Save the channel and its actual models first. In the channel editor, detect a price source or supply a complete JSON endpoint. Preview, select the group used by this API key, review the matched models and confirm. Never assume the cheapest group is yours. Preview tokens expire after 10 minutes on the same instance. Reconfirm after changing the upstream or key.
+Save the channel and its actual models first. In the channel editor, detect a price source or supply a complete JSON endpoint. Click **Use as price source URL** next to the detected address to fill it in without losing the groups, selection or preview. Editing the URL manually requires another detection. Select the group used by this API key, review the matched models and confirm. Never assume the cheapest group is yours. Preview tokens expire after 10 minutes on the same instance. Reconfirm after changing the upstream or key.
 
 **Channel rate means the effective group multiplier.** An override replaces the imported rate. A $4/M base at 0.5× costs $2/M. Overriding with 0.3× makes it $1.20/M, not $0.60/M. Manual model prices are final. With no source you can apply a rate to catalog prices. Cost reporting and managed-key quota charging are independent opt-ins. New requests snapshot their prices separately. Prior requests are not recharged.
 

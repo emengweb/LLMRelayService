@@ -28,13 +28,17 @@ export type ConsoleModelPricing = {
   cache_write?: number
 }
 
+export type ModelKind = "image" | "text"
+
 export type ModelMetadataOverride = {
+  modelKind?: ModelKind
   context?: number
   pricing?: ConsoleModelPricing
   updatedAt: number
 }
 
 export type UpdateModelMetadataPayload = {
+  modelKind?: ModelKind | null
   context?: number | null
   pricing?: Partial<ConsoleModelPricing> | null
 }
@@ -374,6 +378,8 @@ export type TestProviderResult = {
 }
 
 export type GatewayModel = {
+  modelKind?: ModelKind
+  channelRate?: number
   id: string
   channelName: string
   type: "anthropic" | "openai"

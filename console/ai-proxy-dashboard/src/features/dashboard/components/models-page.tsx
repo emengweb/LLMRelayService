@@ -1,4 +1,4 @@
-import { type CSSProperties, useEffect, useState } from "react"
+import { type CSSProperties, useDeferredValue, useEffect, useMemo, useState } from "react"
 import { BookOpen, RefreshCw, Terminal, Wifi } from "lucide-react"
 import { useTranslation } from "react-i18next"
 
@@ -6,7 +6,7 @@ import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { PageHeader } from "@/components/ui/page-header"
-import { TableRowActions } from "@/components/patterns"
+import { FilterCard, TableRowActions } from "@/components/patterns"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty"
@@ -18,9 +18,10 @@ import { Skeleton } from "@/components/ui/skeleton"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { fetchModels, testProvider, updateModelMetadata } from "@/features/dashboard/api"
-import type { ConsoleModelPricing, GatewayModel, TestProviderResult } from "@/features/dashboard/types"
+import type { ConsoleModelPricing, GatewayModel, ModelKind, TestProviderResult } from "@/features/dashboard/types"
 import { PriceAmount, PriceComparison, PriceSource } from "./price-comparison"
 import type { PriceRow, Quote } from "./price-client"
+import { Choice } from "./route-tools"
 import { InfoHint } from "./route-info"
 
 function formatContext(context?: number) {
@@ -56,24 +57,40 @@ function ModelTable({
   }
 
   return (
-    <Table>
+    <Table className="[&_td]:text-xs [&_th]:text-xs">
       <TableHeader>
         <TableRow>
           <TableHead>{t("models.modelId")}</TableHead>
+          <TableHead>{t("models.channel")}</TableHead>
+          <TableHead>{t("models.channelRate")}</TableHead>
           <TableHead>{t("models.contextLength")}</TableHead>
           <TableHead>{en ? "Price source" : "价格来源"}</TableHead>
           <TableHead>{t("models.inputPrice")}</TableHead>
           <TableHead>{t("models.outputPrice")}</TableHead>
           <TableHead>{t("models.cacheReadPrice")}</TableHead>
           <TableHead>{t("models.cacheWritePrice")}</TableHead>
-          <TableHead>{t("models.channel")}</TableHead>
           <TableHead />
         </TableRow>
       </TableHeader>
       <TableBody>
         {models.map((model) => (
           <TableRow key={`${model.channelName}:${model.id}`}>
-            <TableCell className="font-mono text-xs">{model.id}</TableCell>
+            <TableCell>
+              <div className="flex items-center gap-2">
+                <span className="font-mono">{model.id}</span>
+                {(model.modelKind === "image" || model.override?.modelKind) && (
+                  <Badge variant="secondary">
+                    {t(model.modelKind === "image" ? "models.image" : "models.nonImage")}
+                    {model.override?.modelKind && ` · ${t("models.manualBadge")}`}
+                  </Badge>
+                )}
+              </div>
+            </TableCell>
+            <TableCell><Badge variant="outline" className="font-normal">{model.channelName}</Badge></TableCell>
+            <TableCell className="tabular-nums">
+              {model.channelRate ?? 1}×
+              {model.override?.pricing && <span className="ml-1 text-muted-foreground">{t("models.notApplied")}</span>}
+            </TableCell>
             <TableCell className="text-muted-foreground">
               <span>{formatContext(model.context)}</span>
               {model.override?.context != null && (
@@ -99,11 +116,6 @@ function ModelTable({
                 </TableCell>
               ))
             )}
-            <TableCell>
-              <Badge variant="outline" className="font-normal">
-                {model.channelName}
-              </Badge>
-            </TableCell>
             <TableCell className="text-right">
               <TableRowActions>
                 <TableRowActions.Action
@@ -122,6 +134,9 @@ function ModelTable({
 }
 
 type ModelMetadataDraft = {
+  modelKind: ModelKind | "auto"
+  billing: "auto" | "tokens" | "request"
+  perRequest: string
   context: string
   input: string
   output: string
@@ -130,6 +145,7 @@ type ModelMetadataDraft = {
 }
 
 type ParsedModelMetadataDraft = {
+  modelKind: ModelKind | null
   context: number | null
   pricing: Partial<ConsoleModelPricing> | null
 }
@@ -140,8 +156,12 @@ function numberToDraft(value: number | undefined): string {
 
 function createMetadataDraft(model: GatewayModel): ModelMetadataDraft {
   // Only explicit overrides belong in the payload. Effective values are placeholders.
-  const pricing = model.override?.pricing
+  const manual = model.override?.pricing
+  const pricing = manual?.perRequest == null ? manual : undefined
   return {
+    modelKind: model.override?.modelKind ?? "auto",
+    billing: manual?.perRequest != null ? "request" : manual ? "tokens" : "auto",
+    perRequest: numberToDraft(manual?.perRequest),
     context: numberToDraft(model.override?.context),
     input: numberToDraft(pricing?.input),
     output: numberToDraft(pricing?.output),
@@ -175,14 +195,17 @@ function buildPricingDraft(
   draft: ModelMetadataDraft,
   t: (key: string, options?: Record<string, unknown>) => string
 ): Partial<ConsoleModelPricing> | null {
+  if (draft.billing === "auto") return null
+  if (draft.billing === "request") {
+    const perRequest = parseOptionalNumber(draft.perRequest, t("models.fee"), t, { min: 0 })
+    if (perRequest == null) throw new Error(t("models.feeRequired"))
+    return { perRequest }
+  }
   const pricing = {
     input: parseOptionalNumber(draft.input, t("models.inputPrice"), t, { min: 0 }),
     output: parseOptionalNumber(draft.output, t("models.outputPrice"), t, { min: 0 }),
     cache_read: parseOptionalNumber(draft.cacheRead, t("models.cacheReadPrice"), t, { min: 0 }),
     cache_write: parseOptionalNumber(draft.cacheWrite, t("models.cacheWritePrice"), t, { min: 0 }),
-  }
-  if (pricing.input == null && pricing.output == null && pricing.cache_read == null && pricing.cache_write == null) {
-    return null
   }
   if (pricing.input == null || pricing.output == null) {
     throw new Error(t("models.customPricingRequired"))
@@ -201,7 +224,7 @@ function parseMetadataDraft(
 ): ParsedModelMetadataDraft {
   const context = parseOptionalNumber(draft.context, t("models.contextLength"), t, { integer: true, min: 1 })
   const pricing = buildPricingDraft(draft, t)
-  return { context, pricing }
+  return { context, pricing, modelKind: draft.modelKind === "auto" ? null : draft.modelKind }
 }
 
 function LoadingSkeleton() {
@@ -232,6 +255,9 @@ export function ModelsPage({ onUnauthorized, embedded = false }: { onUnauthorize
   const [editDialogOpen, setEditDialogOpen] = useState(false)
   const [editDialogModel, setEditDialogModel] = useState<CatalogModel | null>(null)
   const [editDraft, setEditDraft] = useState<ModelMetadataDraft>({
+    modelKind: "auto",
+    billing: "auto",
+    perRequest: "",
     context: "",
     input: "",
     output: "",
@@ -320,10 +346,7 @@ export function ModelsPage({ onUnauthorized, embedded = false }: { onUnauthorize
     setSavingMetadata(true)
     try {
       const parsedDraft = parseMetadataDraft(editDraft, t)
-      const updated = await updateModelMetadata(editDialogModel.channelName, editDialogModel.id, {
-        context: parsedDraft.context,
-        pricing: parsedDraft.pricing,
-      })
+      const updated = await updateModelMetadata(editDialogModel.channelName, editDialogModel.id, parsedDraft)
       const updateList = (models: GatewayModel[] | null) =>
         models?.map((model) => (model.channelName === updated.channelName && model.id === updated.id ? updated : model)) ??
         null
@@ -346,6 +369,20 @@ export function ModelsPage({ onUnauthorized, embedded = false }: { onUnauthorize
     }
   }
 
+  const [search, setSearch] = useState("")
+  const [channel, setChannel] = useState("")
+  const [kind, setKind] = useState("all")
+  const query = useDeferredValue(search.trim().toLowerCase())
+  const channels = useMemo(() => Array.from(new Set(
+    [...(openaiModels ?? []), ...(anthropicModels ?? [])].map((model) => model.channelName)
+  )).sort(), [openaiModels, anthropicModels])
+  const filtered = (models: GatewayModel[] | null) => models?.filter((model) =>
+    (!channel || model.channelName === channel) && (kind === "all" || model.modelKind === kind) &&
+    model.id.toLowerCase().includes(query)
+  ) ?? []
+  const openai = filtered(openaiModels)
+  const anthropic = filtered(anthropicModels)
+  const filtering = !!(query || channel || kind !== "all")
   const totalCount = (openaiModels?.length ?? 0) + (anthropicModels?.length ?? 0)
   const automatic = (value?: number) => (value == null ? t("models.emptyMeansAuto") : `${en ? "Auto" : "自动"}: ${value}`)
   const automaticPricing =
@@ -415,6 +452,54 @@ export function ModelsPage({ onUnauthorized, embedded = false }: { onUnauthorize
             </Alert>
           )}
 
+          <FilterCard
+            title={t("models.filters", { count: openai.length + anthropic.length, total: totalCount })}
+            gridClassName="grid gap-3 sm:grid-cols-3"
+            onReset={() => { setSearch(""); setChannel(""); setKind("all") }}
+            resetDisabled={!search && !channel && kind === "all"}
+          >
+            <Field>
+              <FieldLabel htmlFor="catalog-query">{t("models.modelId")}</FieldLabel>
+              <Input id="catalog-query" type="search" value={search} placeholder={t("models.search")}
+                onChange={(event) => setSearch(event.target.value)} />
+            </Field>
+            <Field>
+              <FieldLabel>{t("models.channel")}</FieldLabel>
+              <Choice label={t("models.channel")} value={channel ? `:${channel}` : "all"}
+                change={(value) => setChannel(value === "all" ? "" : value.slice(1))}
+                options={[["all", t("models.allChannels")], ...channels.map((name): [string, string] => [`:${name}`, name])]} />
+            </Field>
+            <Field>
+              <FieldLabel>{t("models.kind")}</FieldLabel>
+              <Choice label={t("models.kind")} value={kind} change={setKind}
+                options={[["all", t("models.allTypes")], ["image", t("models.image")], ["text", t("models.nonImage")]]} />
+            </Field>
+          </FilterCard>
+          {filtering && !loading && !error && !openai.length && !anthropic.length && (
+            <Empty><EmptyHeader><EmptyTitle>{t("models.noResults")}</EmptyTitle></EmptyHeader></Empty>
+          )}
+          {([
+            ["Anthropic", anthropicModels, anthropic, "models.anthropicDesc"],
+            ["OpenAI", openaiModels, openai, "models.openaiDesc"],
+          ] as const).map(([name, models, visible, description]) =>
+            filtering && models && !visible.length ? null : (
+              <Card key={name} className="min-w-0">
+                <CardHeader>
+                  <div className="flex items-center gap-2">
+                    <CardTitle>{name}</CardTitle>
+                    {models && <Badge variant="secondary">{visible.length}</Badge>}
+                  </div>
+                  <CardDescription>{t(description)}</CardDescription>
+                </CardHeader>
+                <CardContent className="min-w-0 p-0">
+                  {models === null ? <LoadingSkeleton /> : (
+                    <ModelTable models={visible} onTest={openTestDialog} onEdit={openEditDialog} />
+                  )}
+                </CardContent>
+              </Card>
+            )
+          )}
+
           {/* Endpoint reference */}
           <Card>
             <CardHeader>
@@ -429,7 +514,7 @@ export function ModelsPage({ onUnauthorized, embedded = false }: { onUnauthorize
                 <div className="space-y-1.5">
                   <p className="text-xs font-medium text-foreground">{t("models.openaiProtocol")}</p>
                   <div className="space-y-1">
-                    {["/openai/v1/chat/completions", "/openai/v1/responses", "/openai/v1/models"].map((path) => (
+                    {["/openai/v1/chat/completions", "/openai/v1/responses", "/openai/v1/images/generations", "/openai/v1/images/edits", "/openai/v1/models"].map((path) => (
                       <code
                         key={path}
                         className="block rounded bg-muted px-2 py-1 font-mono text-xs break-all text-muted-foreground"
@@ -453,42 +538,6 @@ export function ModelsPage({ onUnauthorized, embedded = false }: { onUnauthorize
                   </div>
                 </div>
               </div>
-            </CardContent>
-          </Card>
-
-          {/* Anthropic */}
-          <Card>
-            <CardHeader>
-              <div className="flex items-center gap-2">
-                <CardTitle>Anthropic</CardTitle>
-                {anthropicModels !== null && <Badge variant="secondary">{anthropicModels.length}</Badge>}
-              </div>
-              <CardDescription>{t("models.anthropicDesc")}</CardDescription>
-            </CardHeader>
-            <CardContent className="p-0">
-              {anthropicModels === null ? (
-                <LoadingSkeleton />
-              ) : (
-                <ModelTable models={anthropicModels} onTest={openTestDialog} onEdit={openEditDialog} />
-              )}
-            </CardContent>
-          </Card>
-
-          {/* OpenAI */}
-          <Card>
-            <CardHeader>
-              <div className="flex items-center gap-2">
-                <CardTitle>OpenAI</CardTitle>
-                {openaiModels !== null && <Badge variant="secondary">{openaiModels.length}</Badge>}
-              </div>
-              <CardDescription>{t("models.openaiDesc")}</CardDescription>
-            </CardHeader>
-            <CardContent className="p-0">
-              {openaiModels === null ? (
-                <LoadingSkeleton />
-              ) : (
-                <ModelTable models={openaiModels} onTest={openTestDialog} onEdit={openEditDialog} />
-              )}
             </CardContent>
           </Card>
         </TabsContent>
@@ -553,17 +602,13 @@ export function ModelsPage({ onUnauthorized, embedded = false }: { onUnauthorize
       </Dialog>
 
       <Dialog open={editDialogOpen} onOpenChange={setEditDialogOpen}>
-        <DialogContent className="sm:max-w-2xl">
+        <DialogContent className="max-h-[90dvh] overflow-y-auto sm:max-w-2xl">
           <DialogHeader>
             <div className="flex items-center gap-1">
               <DialogTitle>{t("models.editDialogTitle")}</DialogTitle>
               <InfoHint
                 label={t("models.manualBadge")}
-                description={
-                  en
-                    ? "Only manual values are editable. Enter both input and output as final USD prices per million tokens. No channel multiplier is applied. Clear all price fields to restore automatic pricing."
-                    : "只回填手动值。输入、输出价格须成对填写，单位为美元 / 百万 Token，手动价为最终价，不再乘渠道倍率。清空全部价格可恢复自动取价。"
-                }
+                description={t("models.billingHint")}
               />
             </div>
             <DialogDescription className="break-all">
@@ -577,26 +622,45 @@ export function ModelsPage({ onUnauthorized, embedded = false }: { onUnauthorize
             </Alert>
           ) : null}
           <FieldGroup className="grid gap-4 md:grid-cols-2">
-            {(
+            <Field>
+              <FieldLabel>{t("models.kind")}</FieldLabel>
+              <Choice label={t("models.kind")} value={editDraft.modelKind}
+                change={(value) => setEditDraft({ ...editDraft, modelKind: value as ModelMetadataDraft["modelKind"] })}
+                options={[["auto", t("models.detect")], ["image", t("models.image")], ["text", t("models.nonImage")]]} />
+            </Field>
+            <Field>
+              <FieldLabel htmlFor="model-context-override">{t("models.contextLength")}</FieldLabel>
+              <Input id="model-context-override" inputMode="numeric" value={editDraft.context} disabled={savingMetadata}
+                placeholder={automatic(editDialogModel?.override?.context == null ? editDialogModel?.context : undefined)}
+                onChange={(event) => setEditDraft({ ...editDraft, context: event.target.value })} />
+            </Field>
+            <Field className={editDraft.billing === "request" ? undefined : "md:col-span-2"}>
+              <FieldLabel>{t("models.billing")}</FieldLabel>
+              <Choice label={t("models.billing")} value={editDraft.billing}
+                change={(value) => { setEditError(""); setEditDraft({ ...editDraft, billing: value as ModelMetadataDraft["billing"] }) }}
+                options={[["auto", t("models.autoPrice")], ["request", t("models.byRequest")], ["tokens", t("models.byTokens")]]} />
+            </Field>
+            {editDraft.billing === "request" && (
+              <Field>
+                <FieldLabel htmlFor="model-fee">{t("models.fee")}</FieldLabel>
+                <Input id="model-fee" inputMode="decimal" placeholder="0.08" value={editDraft.perRequest}
+                  disabled={savingMetadata} onChange={(event) => setEditDraft({ ...editDraft, perRequest: event.target.value })} />
+              </Field>
+            )}
+            {editDraft.billing === "tokens" && (
               [
-                [
-                  "context",
-                  "context",
-                  "contextLength",
-                  editDialogModel?.override?.context == null ? editDialogModel?.context : undefined,
-                ],
                 ["input", "input-price", "inputPrice", automaticPricing?.input],
                 ["output", "output-price", "outputPrice", automaticPricing?.output],
                 ["cacheRead", "cache-read-price", "cacheReadPrice", automaticPricing?.cache_read],
                 ["cacheWrite", "cache-write-price", "cacheWritePrice", automaticPricing?.cache_write],
               ] as const
             ).map(([key, name, label, value]) => (
-              <Field key={key} className={key === "context" ? "md:col-span-2" : undefined}>
+              <Field key={key}>
                 <FieldLabel htmlFor={`model-${name}-override`}>{t(`models.${label}`)}</FieldLabel>
                 <FieldContent>
                   <Input
                     id={`model-${name}-override`}
-                    inputMode={key === "context" ? "numeric" : "decimal"}
+                    inputMode="decimal"
                     placeholder={automatic(value)}
                     value={editDraft[key]}
                     disabled={savingMetadata}
@@ -606,6 +670,10 @@ export function ModelsPage({ onUnauthorized, embedded = false }: { onUnauthorize
               </Field>
             ))}
           </FieldGroup>
+          <p className="text-xs text-muted-foreground">
+            {t("models.rateNote", { rate: editDialogModel?.channelRate ?? 1 })}
+            {editDraft.billing === "request" && ` ${t("models.feeHint")}`}
+          </p>
           <DialogFooter>
             <Button type="button" variant="outline" onClick={() => setEditDialogOpen(false)}>
               {t("common.cancel")}

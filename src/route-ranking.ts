@@ -6,6 +6,7 @@ export function validateRule(input: DynamicRule): DynamicRule {
   const model = text(input.model);
   if (
     !model ||
+    (input.modelKind !== undefined && input.modelKind !== 'image' && input.modelKind !== 'text') ||
     !['openai', 'anthropic'].includes(type) ||
     !['priority', 'cost', 'value', 'balanced', 'reliability', 'latency'].includes(strategy)
   )
@@ -21,6 +22,7 @@ export function validateRule(input: DynamicRule): DynamicRule {
   if (!Object.values(w).some(Boolean)) throw new Error('At least one weight must be positive');
   return {
     model,
+    ...(input.modelKind ? { modelKind: input.modelKind } : {}),
     type,
     strategy,
     weights: w,
@@ -67,6 +69,7 @@ export function rank(
     (r) =>
       r.model === rule.model &&
       r.type === rule.type &&
+      (!rule.modelKind || r.modelKind === rule.modelKind) &&
       r.enabled &&
       !r.explicitOnly &&
       !excluded.has(r.uuid) &&

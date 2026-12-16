@@ -517,9 +517,8 @@ function RankingDialog({
           </div>
         ) : (
           <div className="grid min-h-0 min-w-0 grid-cols-1 gap-4 overflow-y-auto overscroll-contain md:grid-cols-2 md:grid-rows-[minmax(0,1fr)] md:overflow-hidden">
-            {/* Only the scroll container is RTL, so the controls retain their reading order. */}
-            <div className="min-h-0 min-w-0 md:overflow-x-hidden md:overflow-y-auto md:overscroll-contain md:[direction:rtl]">
-              <fieldset dir="ltr" className="min-w-0 p-1 md:pl-2" disabled={busy}>
+            <div className="min-h-0 min-w-0 md:overflow-x-hidden md:overflow-y-auto md:overscroll-contain">
+              <fieldset className="min-w-0 p-1 md:pr-2" disabled={busy}>
                 <RankingFields
                   rule={rule}
                   change={change}

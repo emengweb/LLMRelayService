@@ -296,6 +296,7 @@ export function RankingFields({
       ].sort(),
     [providers, rule.type]
   )
+  const kindLabel = text("模型类型", "Model type")
   const protocol = text("协议", "Protocol")
   const strategy = text("排序方式", "Rank by")
   const filters = text("筛选条件", "Filters")
@@ -355,6 +356,25 @@ export function RankingFields({
               ["balanced", text("组合评分", "Weighted score")],
             ]}
           />
+        </div>
+        <div className="col-span-2 grid min-w-0 gap-1">
+          <span className="font-medium">{kindLabel}</span>
+          <Choice
+            label={kindLabel}
+            value={rule.modelKind ?? "all"}
+            change={(value) => change({ modelKind: value === "all" ? undefined : value as DynamicRule["modelKind"], pin: "" })}
+            options={[
+              ["all", text("不限类型", "All types")],
+              ["image", text("图片生成", "Image generation")],
+              ["text", text("非生图", "Non-image")],
+            ]}
+          />
+          {rule.modelKind === "image" && (
+            <p className="text-xs text-muted-foreground">{text(
+              "仅匹配模型目录中同名、同协议的生图模型。请分开配置 OpenAI 图片和 Gemini 原生接口。",
+              "Matches image generators with the same ID and protocol in the catalog. Keep OpenAI Images and native Gemini endpoints separate."
+            )}</p>
+          )}
         </div>
         {number("limit", text("最多目标数", "Max targets"))}
         {number("windowMin", text("统计窗口（分钟）", "Window (min)"))}

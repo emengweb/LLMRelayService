@@ -45,6 +45,7 @@ export type ChannelPrice = {
   total: number;
 };
 export type PriceRow = {
+  modelKind?: 'image' | 'text';
   channel: string;
   uuid: string;
   type: 'openai' | 'anthropic';
@@ -71,6 +72,7 @@ export type SourcePreview = {
 };
 export type Strategy = 'priority' | 'cost' | 'reliability' | 'latency' | 'value' | 'balanced';
 export type DynamicRule = {
+  modelKind?: 'image' | 'text';
   enabled: boolean;
   model: string;
   type: 'openai' | 'anthropic';

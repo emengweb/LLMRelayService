@@ -1035,7 +1035,7 @@ export function ProvidersPage({
           <TabsList
             variant="line"
             aria-label={t("providers.editChannel")}
-            className="w-full justify-start p-0 sm:w-fit"
+            className="w-full justify-start p-0 [--tabs-line-bottom:0px] sm:w-fit"
           >
             <TabsTrigger
               value="channel"
@@ -1373,7 +1373,7 @@ export function ProvidersPage({
 
   return (
     <>
-      <div className="flex h-full flex-col">
+      <div className="flex min-w-0 flex-1 flex-col lg:min-h-0">
         {providers.length === 0 ? (
           <Empty className="border">
             <EmptyHeader>
@@ -1393,7 +1393,7 @@ export function ProvidersPage({
             </EmptyContent>
           </Empty>
         ) : (
-          <div className="grid min-w-0 flex-1 grid-cols-1 lg:min-h-[calc(100vh-9rem)] lg:grid-cols-[minmax(0,1fr)_minmax(0,1.05fr)] lg:overflow-hidden">
+          <div className="grid min-w-0 flex-1 grid-cols-1 lg:min-h-0 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.05fr)] lg:grid-rows-1">
             {/* Channel list */}
             <div className={cn("min-h-0 min-w-0 flex-col border-b border-border lg:flex lg:border-b-0 lg:border-r", dialogOpen ? "hidden" : "flex")}>
               <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border px-4 py-3 sm:px-5">
@@ -1468,7 +1468,7 @@ export function ProvidersPage({
                   </Button>
                 </div>
               )}
-              <div className="flex flex-1 flex-col overflow-auto">
+              <div className="flex flex-1 flex-col lg:overflow-auto">
                 {displayedProviders.length === 0 ? (
                   <div className="flex h-full min-h-[200px] items-center justify-center text-xs text-muted-foreground">
                     {t("common.noData")}
@@ -1583,7 +1583,7 @@ export function ProvidersPage({
               </div>
             </div>
             {/* Edit pane */}
-            <div className={cn("min-h-0 min-w-0 flex-col lg:flex lg:overflow-auto", dialogOpen ? "flex" : "hidden")}>
+            <div className={cn("relative min-h-0 min-w-0 flex-col lg:flex lg:overflow-auto", dialogOpen ? "flex" : "hidden")}>
               <Button
                 ref={mobileEditRef}
                 type="button"
