@@ -47,6 +47,28 @@ describe('gateway failover policy', () => {
     expect(getCustomModelFallbackModels(policy, 'unknown')).toEqual([]);
   });
 
+  it('keeps legacy limits unless opted in, and validates two-level settings', () => {
+    const old = normalizeGatewayFailoverPolicy({ smartFailover: true, maxFallbackAttempts: 0, retryAttempts: 0 });
+    expect(old.smartBudgetMode).toBe('legacy');
+    expect(decideFailure(old, { kind: 'status', status: 503 }, 0).action).toBe('return');
+    for (const invalid of [{ smartBudgetMode: 'auto' }, { smartChannelRetries: -1 }, { smartChannelRetries: 101 },
+      { retryInitialMs: 0 }, { retryInitialMs: 3000, retryMaxMs: 2000 }, { retryMaxMs: 60001 }, { errorActions: { quota: 'wait' } }]) {
+      expect(() => normalizeGatewayFailoverPolicy(invalid as never)).toThrow();
+    }
+  });
+
+  it('waits for transient failures only, respecting Retry-After and individual overrides', () => {
+    const p = normalizeGatewayFailoverPolicy({ smartFailover: true, smartBudgetMode: 'request',
+      smartChannelRetries: 30, defaultErrorAction: 'wait', errorActions: { status_429: 'system' } });
+    expect(decideFailure(p, { kind: 'capacity', retryAfterMs: 30000 }, 12)).toMatchObject({ action: 'retry', delayMs: 30000 });
+    expect(decideFailure(p, { kind: 'capacity' }, 29).delayMs).toBeLessThanOrEqual(15000);
+    expect(decideFailure(p, { kind: 'capacity' }, 30).action).toBe('switch');
+    for (const kind of ['quota', 'model_unavailable', 'upstream_auth', 'status_429']) {
+      expect(decideFailure(p, { kind }, 0).action).toBe('switch');
+    }
+    expect(decideFailure(p, { kind: 'status', status: 400 }, 0).action).toBe('return');
+  });
+
   it('validates retry and fallback limits', () => {
     expect(() => normalizeGatewayFailoverPolicy({ retryAttempts: 6 })).toThrow('retryAttempts');
     expect(() => normalizeGatewayFailoverPolicy({ maxFallbackAttempts: 21 })).toThrow('maxFallbackAttempts');
@@ -136,11 +158,17 @@ it.skipIf(!scratchDirectory)('persists the smart default and system exceptions a
     clearGatewayFailoverPolicyCache();
     expect(await getGatewayFailoverPolicy()).toMatchObject(edit);
     expect(await updateGatewayFailoverPolicy({ maxTotalAttempts: 5 })).toMatchObject(edit);
-    await updateGatewayFailoverPolicy({ defaultErrorAction: 'system', errorActions: {} });
+    const adaptive = { smartBudgetMode: 'request', smartChannelRetries: 30, defaultErrorAction: 'wait', retryInitialMs: 800, retryMaxMs: 8000 } as const;
+    await updateGatewayFailoverPolicy(adaptive);
+    clearGatewayFailoverPolicyCache();
+    expect(await getGatewayFailoverPolicy()).toMatchObject(adaptive);
+    expect(await updateGatewayFailoverPolicy({ retryAttempts: 1 })).toMatchObject(adaptive);
+    await updateGatewayFailoverPolicy({ defaultErrorAction: 'system', errorActions: {}, smartChannelRetries: null });
     clearGatewayFailoverPolicyCache();
     const reset = await getGatewayFailoverPolicy();
     expect(reset.defaultErrorAction).toBe('system');
     expect(reset.errorActions).toEqual({});
+    expect(reset.smartChannelRetries).toBeNull();
   } finally {
     await updateGatewayFailoverPolicy(original);
     clearGatewayFailoverPolicyCache();

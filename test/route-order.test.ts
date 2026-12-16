@@ -58,6 +58,14 @@ test('draft previews preserve alias and custom order, then provider priority and
   expect(plan).toMatchObject({ switchBudget: 3, maxSwitches: 1, maxTotalAttempts: 2, attemptsNeeded: 8 });
 });
 
+test('request budget replaces the legacy switch limit in previews', () => {
+  const plan = buildRoutePlan({ requestModel: 'm', requestType: 'openai', aliases: [],
+    providers: [provider('a', ['m']), provider('b', ['m']), provider('c', ['m'])],
+    policy: { ...policy, smartBudgetMode: 'request', smartChannelRetries: 4, maxFallbackAttempts: 0 },
+  });
+  expect(plan).toMatchObject({ requestMode: true, channelLimit: 4, maxSwitches: 1, maxTotalAttempts: 2 });
+});
+
 test('an enabled alias without an eligible primary never starts from direct or custom fallback routes', () => {
   const plan = buildRoutePlan({
     requestModel: 'public', requestType: 'anthropic', policy, aliases: [], draftTargets: [],

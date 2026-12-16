@@ -20,10 +20,14 @@ export interface RelayErrorRule {
 
 export interface GatewayFailoverPolicy {
   smartFailover: boolean;
+  smartBudgetMode: 'legacy' | 'request';
+  smartChannelRetries: number | null;
+  retryInitialMs: number;
+  retryMaxMs: number;
   maxTotalAttempts: number;
   firstProgressTimeoutMs: number;
   totalTimeoutMs: number;
-  defaultErrorAction: RelayErrorAction | 'system';
+  defaultErrorAction: RelayErrorAction | 'system' | 'wait';
   errorActions: Partial<Record<string, RelayErrorAction | 'system'>>;
   customErrorRules: RelayErrorRule[];
   enabled: boolean;
@@ -63,6 +67,10 @@ const SETTINGS_WARNING_INTERVAL_MS = 60_000;
 
 export const CODE_DEFAULT_GATEWAY_FAILOVER_POLICY: GatewayFailoverPolicy = {
   smartFailover: false,
+  smartBudgetMode: 'legacy',
+  smartChannelRetries: null,
+  retryInitialMs: 1_000,
+  retryMaxMs: 15_000,
   maxTotalAttempts: 8,
   firstProgressTimeoutMs: 45_000,
   totalTimeoutMs: 120_000,
@@ -219,7 +227,7 @@ function normalizeAction(action: unknown): RelayErrorAction {
   throw new Error('Invalid failover action');
 }
 
-function normalizePolicyAction(action: unknown): GatewayFailoverPolicy['defaultErrorAction'] {
+function normalizePolicyAction(action: unknown): RelayErrorAction | 'system' {
   return action === 'system' ? action : normalizeAction(action);
 }
 
@@ -255,12 +263,21 @@ export function normalizeGatewayFailoverPolicy(
   input: GatewayFailoverPolicyInput,
   defaults = CODE_DEFAULT_GATEWAY_FAILOVER_POLICY,
 ): GatewayFailoverPolicy {
+  const mode = input.smartBudgetMode === undefined ? defaults.smartBudgetMode : input.smartBudgetMode;
+  if (mode !== 'legacy' && mode !== 'request') throw new Error('Invalid smartBudgetMode');
+  const retries = input.smartChannelRetries === undefined ? defaults.smartChannelRetries : input.smartChannelRetries;
+  const retryInitialMs = budget(input.retryInitialMs ?? defaults.retryInitialMs, 100, 60_000, 'retryInitialMs');
+  const retryMaxMs = budget(input.retryMaxMs ?? defaults.retryMaxMs, retryInitialMs, 60_000, 'retryMaxMs');
+  const action = input.defaultErrorAction ?? defaults.defaultErrorAction;
   return {
+    smartBudgetMode: mode,
+    smartChannelRetries: retries === null ? null : budget(retries, 0, 100, 'smartChannelRetries'),
+    retryInitialMs, retryMaxMs,
     smartFailover: readBoolean(input.smartFailover, defaults.smartFailover),
     maxTotalAttempts: budget(input.maxTotalAttempts ?? defaults.maxTotalAttempts, 1, 126, 'maxTotalAttempts'),
     firstProgressTimeoutMs: budget(input.firstProgressTimeoutMs ?? defaults.firstProgressTimeoutMs, 0, 600_000, 'firstProgressTimeoutMs'),
     totalTimeoutMs: budget(input.totalTimeoutMs ?? defaults.totalTimeoutMs, 0, 900_000, 'totalTimeoutMs'),
-    defaultErrorAction: normalizePolicyAction(input.defaultErrorAction ?? defaults.defaultErrorAction),
+    defaultErrorAction: action === 'wait' ? 'wait' : normalizePolicyAction(action),
     errorActions: normalizeActions(input.errorActions ?? defaults.errorActions),
     customErrorRules: normalizeErrorRules(input.customErrorRules ?? defaults.customErrorRules),
     enabled: readBoolean(input.enabled, defaults.enabled),
@@ -289,6 +306,10 @@ function parseStoredPolicy(valueJson: string): GatewayFailoverPolicyInput {
   const parsed = JSON.parse(valueJson) as GatewayFailoverPolicyInput;
   return {
     smartFailover: parsed.smartFailover,
+    smartBudgetMode: parsed.smartBudgetMode,
+    smartChannelRetries: parsed.smartChannelRetries,
+    retryInitialMs: parsed.retryInitialMs,
+    retryMaxMs: parsed.retryMaxMs,
     maxTotalAttempts: parsed.maxTotalAttempts,
     firstProgressTimeoutMs: parsed.firstProgressTimeoutMs,
     totalTimeoutMs: parsed.totalTimeoutMs,

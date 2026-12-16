@@ -3,6 +3,7 @@ import { Plus, Trash2 } from "lucide-react"
 import { useTranslation } from "react-i18next"
 
 import type { attemptBudget } from "./attempt-budget"
+import { SmartRetryFields, type RetryDraft } from "./smart-retry-fields"
 import { GeekBadge } from "./geek-badge"
 import { InfoHint } from "./route-info"
 import { Button } from "@/components/ui/button"
@@ -188,12 +189,17 @@ function errorFields(
 }
 
 export function RelaySettings({
+  draft, changeDraft, inherited, hasPool,
   budget,
   policy,
   onChange,
 }: {
   policy: GatewayFailoverPolicy
   budget: Budget
+  draft: RetryDraft
+  changeDraft: (patch: Partial<RetryDraft>) => void
+  inherited: string
+  hasPool: boolean
   onChange: (patch: Partial<GatewayFailoverPolicy>) => void
 }) {
   const { i18n } = useTranslation()
@@ -201,6 +207,10 @@ export function RelaySettings({
     .toLowerCase()
     .startsWith("zh")
   const id = useId()
+  const requestMode = policy.smartBudgetMode === "request"
+  const waitHint = zh
+    ? "负载过高和临时限流按退避间隔重试；余额不足、模型不可用或认证失败按系统策略换路。账号池渠道仍优先补试一次。"
+    : "Back off on overload and rate limits. Quota, unavailable models and authentication errors use system switching rules. Pool retry still applies first."
   const keywordRef = useRef<HTMLInputElement>(null)
   const [newStatus, setNewStatus] = useState("")
   const [statusError, setStatusError] = useState<"range" | "duplicate" | null>(
@@ -601,7 +611,21 @@ export function RelaySettings({
         )}
         {policy.smartFailover && (
           <div className="space-y-6">
-            <div className="grid gap-4 sm:grid-cols-3">
+            <div className="flex flex-col gap-2">
+              <Label htmlFor={`${id}-budget-mode`}>{zh ? "重试计数方式" : "Retry accounting"}</Label>
+              <Select value={policy.smartBudgetMode ?? "legacy"} onValueChange={value => onChange({ smartBudgetMode: value as "legacy" | "request" })}>
+                <SelectTrigger id={`${id}-budget-mode`} className="w-full"><SelectValue /></SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="request">{zh ? "两级重试（按渠道与请求）" : "Per channel and request"}</SelectItem>
+                  <SelectItem value="legacy">{zh ? "兼容旧配置" : "Legacy limits"}</SelectItem>
+                </SelectContent>
+              </Select>
+              <p className="text-xs text-muted-foreground">{requestMode
+                ? (zh ? "最大模型回退次数不参与计数。切换目标消耗请求总重试次数，可能比旧配置尝试更多渠道。" : "Switches spend request retries instead of the legacy fallback limit. More channels may be tried.")
+                : (zh ? "保留原有重试、回退和总尝试上限。选择两级重试可单独设置渠道重试次数。" : "Keeps existing retry, fallback and total attempt caps. Switch modes for a channel override.")}</p>
+            </div>
+            {requestMode && <SmartRetryFields draft={draft} change={changeDraft} inherited={inherited} hasPool={hasPool} />}
+            <div className={requestMode ? "grid gap-4 sm:grid-cols-2" : "grid gap-4 sm:grid-cols-3"}>
               {(
                 [
                   [
@@ -629,7 +653,7 @@ export function RelaySettings({
                     text.timeoutBudgetHelp,
                   ],
                 ] as const
-              ).map(([field, label, min, max, value, help]) => (
+              ).filter(([field]) => !requestMode || field !== "maxTotalAttempts").map(([field, label, min, max, value, help]) => (
                 <BudgetInput
                   key={`${field}-${value}`}
                   budget={field === "maxTotalAttempts" ? budget : undefined}
@@ -657,16 +681,14 @@ export function RelaySettings({
                     </Label>
                     <InfoHint
                       label={text.smartDefault}
-                      description={text.systemHint}
+                      description={policy.defaultErrorAction === "wait" ? waitHint : text.systemHint}
                     />
                   </div>
                   <Select
                     value={policy.defaultErrorAction ?? "system"}
                     onValueChange={(value) =>
                       onChange({
-                        defaultErrorAction: value as
-                          | RelayErrorAction
-                          | "system",
+                        defaultErrorAction: value as GatewayFailoverPolicy["defaultErrorAction"],
                       })
                     }
                   >
@@ -678,6 +700,7 @@ export function RelaySettings({
                     </SelectTrigger>
                     <SelectContent>
                       <SelectItem value="system">{text.system}</SelectItem>
+                      <SelectItem value="wait">{zh ? "优先等待恢复" : "Prefer waiting for recovery"}</SelectItem>
                       {actions.map((action) => (
                         <SelectItem key={action} value={action}>
                           {text[action]}
@@ -690,7 +713,7 @@ export function RelaySettings({
                   {!policy.defaultErrorAction ||
                   policy.defaultErrorAction === "system"
                     ? text.systemHint
-                    : text.defaultHint}
+                    : policy.defaultErrorAction === "wait" ? waitHint : text.defaultHint}
                 </p>
               </div>
               <div className="space-y-1">

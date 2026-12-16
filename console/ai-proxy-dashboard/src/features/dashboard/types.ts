@@ -463,10 +463,14 @@ export type RelayErrorRule = {
 
 export type GatewayFailoverPolicy = {
   smartFailover: boolean
+  smartBudgetMode?: "request" | "legacy"
+  smartChannelRetries?: number | null
+  retryInitialMs?: number
+  retryMaxMs?: number
   maxTotalAttempts: number
   firstProgressTimeoutMs: number
   totalTimeoutMs: number
-  defaultErrorAction?: RelayErrorAction | "system"
+  defaultErrorAction?: RelayErrorAction | "system" | "wait"
   errorActions: Partial<Record<string, RelayErrorAction | "system">>
   customErrorRules: RelayErrorRule[]
   enabled: boolean

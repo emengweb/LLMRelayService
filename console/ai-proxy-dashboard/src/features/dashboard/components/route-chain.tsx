@@ -52,10 +52,13 @@ function ProtocolChain({ name, plan }: { name: string; plan: ReturnType<typeof b
     <section className="min-w-0 space-y-2 rounded-lg border p-3 [overflow-wrap:anywhere]">
       <h3 className="text-sm font-semibold">{name}</h3>
       <p className="text-muted-foreground">
-        {english ? `Switch budget: ${plan.switchBudget}; up to ${plan.maxSwitches} in this plan.` : `切换预算：${plan.switchBudget} 次；此计划最多切换 ${plan.maxSwitches} 次。`}
-        {max !== undefined && (english ? ` Smart attempt limit: ${max} (including retries).` : ` 智能总尝试上限：${max} 次（含重试）。`)}
+        {plan.requestMode && max !== undefined ? (english
+          ? `Per channel: ${plan.channelLimit} retries. Request: ${max - 1} retries including switches. Up to ${plan.maxSwitches} switches if no retries are spent in place.`
+          : `单渠道最多重试 ${plan.channelLimit} 次，请求总重试 ${max - 1} 次（含换路）。不原地重试时最多切换 ${plan.maxSwitches} 次。`)
+          : (english ? `Switch budget: ${plan.switchBudget}; up to ${plan.maxSwitches} in this plan.` : `切换预算：${plan.switchBudget} 次；此计划最多切换 ${plan.maxSwitches} 次。`)}
+        {!plan.requestMode && max !== undefined && (english ? ` Smart attempt limit: ${max} (including retries).` : ` 智能总尝试上限：${max} 次（含重试）。`)}
       </p>
-      {max !== undefined && plan.attemptsNeeded > max && (
+      {!plan.requestMode && max !== undefined && plan.attemptsNeeded > max && (
         <p className="text-destructive">
           {english ? `Smart attempt budget is insufficient to use all retries: up to ${plan.attemptsNeeded} attempts are needed.`
             : `智能总尝试预算不足以用完重试次数：最多需要 ${plan.attemptsNeeded} 次尝试。`}
@@ -71,7 +74,7 @@ function ProtocolChain({ name, plan }: { name: string; plan: ReturnType<typeof b
                 {route.via && route.via !== `${route.provider}:${route.model}` && <span className="text-muted-foreground">({route.via})</span>}
                 {!route.modelKnown && <span className="text-muted-foreground">{t("routes.routeMapModelNotListed")}</span>}
                 {index > plan.maxSwitches && (
-                  <span className="text-muted-foreground">{reasons[index > plan.switchBudget ? "switch_budget" : "attempt_budget"][locale]}</span>
+                  <span className="text-muted-foreground">{reasons[!plan.requestMode && index > plan.switchBudget ? "switch_budget" : "attempt_budget"][locale]}</span>
                 )}
               </div>
             </li>

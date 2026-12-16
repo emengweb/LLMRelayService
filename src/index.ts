@@ -22,7 +22,8 @@ import { ensureModelCatalogLoaded, lookupModelContext, lookupModelReasoning } fr
 import { initializeTokenEstimator } from './token-estimator';
 import { applyCorsHeaders, createCorsPreflightResponse, withCorsHeaders } from './cors';
 import { getGatewayTimeoutSettings, selectUpstreamFirstByteTimeoutMs } from './gateway-timeouts';
-import { getCustomModelFallbackModels, getGatewayFailoverPolicy } from './gateway-failover';
+import { usesRequestBudget } from './relay-resilience-errors';
+import { CODE_DEFAULT_GATEWAY_FAILOVER_POLICY, getCustomModelFallbackModels, getGatewayFailoverPolicy } from './gateway-failover';
 import { orderFallbackRoutes } from './route-order';
 import { upstreamAttempts } from './reliability';
 import { decideFailure, inspectResponse, cooldownRemaining, withRetrySlot, noteCooldown, waitForDelay, type RelayDecision, type RelayFailure } from './relay-resilience';
@@ -537,7 +538,17 @@ async function handleProxyRequest(c: any): Promise<Response> {
   const smartFailover = failoverPolicy.enabled && failoverPolicy.smartFailover;
   const retryableStreamRequest = isEventStreamRequestBody(rawPayloadForLog);
   const clientSignal: AbortSignal = c.req.raw.signal;
-  const { totalTimeoutMs, maxTotalAttempts } = failoverPolicy;
+  // In ordinary mode an opted-in pool still needs a deadline, but must not
+  // inherit hidden smart retry settings. Keep existing pool limits for legacy policies.
+  const ordinaryPool = !smartFailover && failoverPolicy.smartBudgetMode === 'request';
+  const totalTimeoutMs = ordinaryPool ? CODE_DEFAULT_GATEWAY_FAILOVER_POLICY.totalTimeoutMs : failoverPolicy.totalTimeoutMs;
+  const maxTotalAttempts = ordinaryPool
+    ? (1 + failoverPolicy.maxFallbackAttempts) * (1 + Math.max(1, failoverPolicy.retryAttempts))
+    : failoverPolicy.maxTotalAttempts;
+  // Only actual same-target retries spend a channel's allowance. All dispatches
+  // (including the first call to another model) spend the request budget.
+  const channelRetries = smartFailover && usesRequestBudget(failoverPolicy) ? new Map<string, number>() : null;
+  const fallbackLimit = channelRetries ? maxTotalAttempts - 1 : failoverPolicy.maxFallbackAttempts;
   const relayStartedAt = nowPerfMs();
   const accountPoolRetryEnabled = (route: RouteResult): boolean => failoverPolicy.enabled && route.accountPoolRetry === true;
   const failedRouteChain: string[] = [];
@@ -558,7 +569,7 @@ async function handleProxyRequest(c: any): Promise<Response> {
   };
 
   const buildFallbackRoutes = (): RouteResult[] => {
-    if (explicitRoute || !failoverPolicy.enabled || failoverPolicy.maxFallbackAttempts <= 0) return [];
+    if (explicitRoute || !failoverPolicy.enabled || fallbackLimit <= 0) return [];
 
     const virtualRouteFallbackCandidates = initialRoute.virtualModel ? routeCandidates.slice(1) : [];
     const customFallbackModels = getCustomModelFallbackModels(failoverPolicy, requestedModel);
@@ -851,7 +862,7 @@ async function handleProxyRequest(c: any): Promise<Response> {
   );
 
   const nextFallback = (): { route?: RouteResult; retryAfterMs?: number } => {
-    if (fallbackAttempts >= failoverPolicy.maxFallbackAttempts) return {};
+    if (fallbackAttempts >= fallbackLimit) return {};
     fallbackRoutes ??= buildFallbackRoutes();
     let retryAfterMs: number | undefined;
     for (let index = 0; index < fallbackRoutes.length; index += 1) {
@@ -972,8 +983,10 @@ async function handleProxyRequest(c: any): Promise<Response> {
       return { response: attempt.localResponse, fromUpstream: false };
     }
 
-    if (previousAttemptRoute === route) retryIndexForRoute += 1;
-    else if (route !== initialRoute) fallbackAttempts += 1;
+    if (previousAttemptRoute === route) {
+      retryIndexForRoute += 1;
+      channelRetries?.set(route.channelName, (channelRetries.get(route.channelName) ?? 0) + 1);
+    } else if (route !== initialRoute) fallbackAttempts += 1;
     previousAttemptRoute = route;
     totalAttempts += 1;
     console.log('[REQ_HEADERS_FWD]', {
@@ -1046,7 +1059,7 @@ async function handleProxyRequest(c: any): Promise<Response> {
     }
     observeAttempt(fromUpstream ? upstreamResponse.status : 0, failure?.kind);
     const decision = failure
-      ? decideFailure(failoverPolicy, failure, retryIndexForRoute, accountPoolRetry, didAccountPoolRetry)
+      ? decideFailure(failoverPolicy, failure, channelRetries?.get(route.channelName) ?? retryIndexForRoute, accountPoolRetry, didAccountPoolRetry)
       : undefined;
     // Publish terminal cooldowns before releasing a retry slot, but let the pool retry go first.
     if (decision && !decision.accountPoolRetry && (smartFailover || accountPoolRetry)) {

@@ -81,6 +81,17 @@ Smart recovery is opt-in. Defaults: eight attempts including the first, 45 secon
 
 Inspection is bounded to small JSON error envelopes (16 KiB, 150 ms) and SSE prefixes (64 KiB). Unknown formats and responses exceeding the inspection window pass through. Never replay a committed stream or a tool call. Cancellation stops retries. A pre-commit deadline returns 504; unavailable cooling candidates may yield 503 with `Retry-After`.
 
+### Per-channel and per-request retries
+
+Open Routes → Failover → Global fallback → Smart failover → Retry accounting. Existing policies without a mode keep legacy limits. Selecting **Per channel and request** and saving replaces the maximum fallback count with a shared request cap, so more backup channels may be tried. Turning smart failover off restores ordinary limits.
+
+- Inherit regular retries or override them with 0–100 extra same-target retries per channel. A new model on the same channel gets its initial call but does not replenish that channel’s retry allowance.
+- Set 0–125 extra requests per client request. The initial dispatch is free of this count. Every retry, pool retry, model fallback or channel switch consumes one. Zero prevents even pool retries.
+- For a single overloaded channel, choose **Prefer waiting for recovery** and set both counts to 10 for up to 11 calls. Capacity and temporary rate limits retry. Quota, missing models and authentication failures keep system actions. Triggers, custom rules and per-category overrides still apply. Pool retry can switch away after a second 429.
+- In this mode delays double from 1000 ms up to 15000 ms with slight jitter. Advanced settings allow 100–60000 ms; the maximum must not be smaller than the initial delay. A longer `Retry-After` wins. The total deadline includes waits and queueing. Never replay committed output or retry non-idempotent work.
+
+Example `PATCH /api/v1/settings/failover`: `{"enabled":true,"smartFailover":true,"smartBudgetMode":"request","smartChannelRetries":10,"maxTotalAttempts":11,"defaultErrorAction":"wait","retryInitialMs":1000,"retryMaxMs":15000}`. The wire field `maxTotalAttempts` includes the first request, so it is one higher than the UI retry count. Set `smartChannelRetries` to `null` to inherit, or `smartBudgetMode` to `"legacy"` for the old accounting.
+
 ### Default smart failover action
 
 Enable recovery and smart failover under Routes → Failover → Global fallback. The common default starts at **Inherit system policy**. Choose return, retry, switch or cool down and switch to change it. The 11 categories follow this common setting unless assigned a specific action or **Inherit system policy** to bypass the common setting. Save the global policy. A `Geek` badge does not indicate that a feature is enabled.

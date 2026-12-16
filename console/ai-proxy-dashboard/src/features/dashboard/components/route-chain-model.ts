@@ -149,7 +149,8 @@ export function buildRoutePlan({
       return route ? [route] : []
     })
 
-  const switchBudget = policy?.enabled ? policy.maxFallbackAttempts : 0
+  const requestMode = !!policy?.enabled && policy.smartFailover && policy.smartBudgetMode === "request"
+  const switchBudget = requestMode ? policy.maxTotalAttempts - 1 : policy?.enabled ? policy.maxFallbackAttempts : 0
   const aliasBackups = targets ? remaining : []
   let fallbackCandidates: RouteCandidate[] = []
   if (primary && policy?.enabled && switchBudget > 0) {
@@ -167,6 +168,7 @@ export function buildRoutePlan({
   const switchLimit = Math.min(fallbackCandidates.length, switchBudget)
   const maxTotalAttempts = policy?.enabled && policy.smartFailover ? policy.maxTotalAttempts : undefined
   const maxSwitches = maxTotalAttempts === undefined ? switchLimit : Math.min(switchLimit, Math.max(0, maxTotalAttempts - 1))
-  const attemptsNeeded = primary ? (switchLimit + 1) * (1 + (policy?.enabled ? policy.retryAttempts : 0)) : 0
-  return { primary, fallbackCandidates, coveredRoutes, excluded, switchBudget, maxSwitches, maxTotalAttempts, attemptsNeeded }
+  const channelLimit = requestMode ? policy.smartChannelRetries ?? policy.retryAttempts : policy?.enabled ? policy.retryAttempts : 0
+  const attemptsNeeded = primary ? (switchLimit + 1) * (1 + channelLimit) : 0
+  return { primary, fallbackCandidates, coveredRoutes, excluded, switchBudget, maxSwitches, maxTotalAttempts, attemptsNeeded, requestMode, channelLimit }
 }

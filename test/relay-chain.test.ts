@@ -114,6 +114,56 @@ function deferred<T>() {
   return { promise, resolve };
 }
 
+describe('two-level recovery budgets', () => {
+  const policy = {
+    smartFailover: true, smartBudgetMode: 'request', defaultErrorAction: 'wait',
+    retryAttempts: 0, maxFallbackAttempts: 0, smartChannelRetries: 2, maxTotalAttempts: 4,
+    retryInitialMs: 100, retryMaxMs: 100,
+  } as const;
+
+  it('waits for a single overloaded channel without needing a fallback', async () => {
+    useProviders('wait-only');
+    loadFailoverPolicyForTest(policy);
+    replies.push(() => httpError(503, 'The model is overloaded.'), () => httpError(429));
+    expect((await request()).status).toBe(200);
+    expect(calledChannels()).toEqual(['wait-only', 'wait-only', 'wait-only']);
+  });
+
+  it('shares a request cap across switches even with the legacy fallback limit at zero', async () => {
+    useProviders('cap-a', 'cap-b', 'cap-c', 'cap-d');
+    loadFailoverPolicyForTest({ ...policy, smartChannelRetries: null, maxTotalAttempts: 3 });
+    replies.push(() => httpError(503), () => httpError(503), () => httpError(503));
+    expect((await request()).status).toBe(503);
+    expect(calledChannels()).toEqual(['cap-a', 'cap-b', 'cap-c']);
+  });
+
+  it('does not renew a channel retry allowance when a fallback changes its model', async () => {
+    loadProviderConfigsForTest({ shared: { ...provider('shared', 10), models: [{ model }, { model: 'second' }] }, other: provider('other', 5) });
+    loadFailoverPolicyForTest({ ...policy, smartChannelRetries: 1, maxTotalAttempts: 6,
+      customModelFallbacks: [{ model, fallbacks: ['shared:second'] }] });
+    replies.push(() => httpError(500), () => httpError(500), () => httpError(500));
+    expect((await request()).status).toBe(200);
+    expect(calledChannels()).toEqual(['shared', 'shared', 'shared', 'other']);
+    expect(requestLog[2]?.model).toBe('second');
+  });
+
+  it('restores ordinary pool retry when smart mode is switched off', async () => {
+    loadProviderConfigsForTest({ pool: { ...provider('normal-pool', 10), accountPoolRetry: true } });
+    loadFailoverPolicyForTest({ ...policy, smartFailover: false, maxTotalAttempts: 1, totalTimeoutMs: 1 });
+    replies.push(() => httpError(429));
+    expect((await request()).status).toBe(200);
+    expect(calledChannels()).toEqual(['normal-pool', 'normal-pool']);
+  });
+
+  it('does not allow a pool retry to exceed a zero extra-request budget', async () => {
+    loadProviderConfigsForTest({ only: { ...provider('pool-zero', 10), accountPoolRetry: true } });
+    loadFailoverPolicyForTest({ ...policy, maxTotalAttempts: 1 });
+    replies.push(() => httpError(429));
+    expect((await request()).status).toBe(429);
+    expect(calledChannels()).toEqual(['pool-zero']);
+  });
+});
+
 describe('relay route chain', () => {
   it('continues through three queued fallbacks when each preceding route fails', async () => {
     useProviders('long-a', 'long-b', 'long-c', 'long-d');

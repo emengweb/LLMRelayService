@@ -114,6 +114,18 @@ export function isAccountPoolFailure(failure: RelayFailure): boolean {
   return failure.kind === 'quota' || failure.kind === 'status_429' || failure.status === 429;
 }
 
+export function usesRequestBudget(policy: GatewayFailoverPolicy): boolean {
+  return policy.smartFailover && policy.smartBudgetMode === 'request';
+}
+
+function retryDelay(policy: GatewayFailoverPolicy, index: number, retryAfter: number): number {
+  const adaptive = usesRequestBudget(policy) || (policy.smartFailover && policy.defaultErrorAction === 'wait');
+  const base = adaptive ? policy.retryInitialMs : 100;
+  const cap = adaptive ? policy.retryMaxMs : 2_000;
+  const jitter = adaptive ? 0.9 + 0.1 * Math.random() : 0.5 + 0.5 * Math.random();
+  return Math.max(retryAfter, Math.ceil(Math.min(cap, base * 2 ** index) * jitter));
+}
+
 export function decideFailure(
   policy: GatewayFailoverPolicy,
   failure: RelayFailure,
@@ -128,8 +140,10 @@ export function decideFailure(
   const stop: RelayDecision = { action: 'return', reason, delayMs: 0, cooldownMs: 0 };
   if (!policy.enabled) return stop;
 
-  const canRetry = !afterAccountPoolRetry && retryIndex < policy.retryAttempts;
-  const canSwitch = policy.maxFallbackAttempts > 0;
+  const requestBudget = usesRequestBudget(policy);
+  const retries = requestBudget ? policy.smartChannelRetries ?? policy.retryAttempts : policy.retryAttempts;
+  const canRetry = !afterAccountPoolRetry && retryIndex < retries;
+  const canSwitch = requestBudget ? policy.maxTotalAttempts > 1 : policy.maxFallbackAttempts > 0;
   const statusEnabled = status != null && shouldTriggerFailover(policy, { kind: 'status', status });
   const statusTriggerDisabled = ((status === 408 || status === 429 || is5xx) && !statusEnabled)
     || (kind === 'status_429' && !policy.retryOnStatusCodes.includes(429));
@@ -139,14 +153,16 @@ export function decideFailure(
   const selected = defaultActions.has(category)
     ? policy.errorActions[category] ?? (policy.smartFailover ? policy.defaultErrorAction : undefined)
     : undefined;
-  const override = custom ?? (selected === 'system' ? undefined : selected);
+  const wait = selected === 'wait' && (category === 'capacity' || category === 'status_429');
+  const override = custom ?? (wait ? 'retry' : selected === 'system' || selected === 'wait' ? undefined : selected);
   if (accountPoolRetry && isAccountPoolFailure(failure)) {
     if (override === 'return' || statusTriggerDisabled) return stop;
     // An ordinary retry already spent this route's chance to try another pool account.
     const retryAfter = failure.retryAfterMs ?? 0;
     const cooldownMs = Math.max(COOLDOWN_DEFAULT_MS, retryAfter);
     if (retryIndex === 0) {
-      return { ...stop, action: 'retry', delayMs: retryAfter, cooldownMs, accountPoolRetry: true };
+      const delayMs = requestBudget ? retryDelay(policy, retryIndex, retryAfter) : retryAfter;
+      return { ...stop, action: 'retry', delayMs, cooldownMs, accountPoolRetry: true };
     }
     return { ...stop, action: canSwitch ? 'switch' : 'return', cooldownMs };
   }
@@ -175,8 +191,7 @@ export function decideFailure(
     return { ...stop, action: canSwitch ? 'switch' : 'return', cooldownMs: Math.max(COOLDOWN_DEFAULT_MS, retryAfter) };
   }
   if (action === 'retry' && canRetry) {
-    const backoff = Math.min(2_000, 100 * 2 ** retryIndex);
-    return { ...stop, action: 'retry', delayMs: Math.max(Math.ceil(backoff * (0.5 + 0.5 * Math.random())), retryAfter) };
+    return { ...stop, action: 'retry', delayMs: retryDelay(policy, retryIndex, retryAfter) };
   }
   if (action !== 'return' && canSwitch) return { ...stop, action: 'switch' };
   return stop;

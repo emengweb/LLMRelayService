@@ -84,6 +84,7 @@ import { getPrices, takeRouteDraft } from "./price-client"
 import { draftTargets, targetKey } from "./route-import"
 import { RouteRankingTools } from "./route-ranking"
 import { attemptBudget } from "./attempt-budget"
+import { parseRetryDraft, retryDraft, type RetryDraft } from "./smart-retry-fields"
 import { RelaySettings } from "./relay-settings"
 import { RouteDiagnostics } from "./route-diagnostics"
 import { RouteTools } from "./route-tools"
@@ -119,6 +120,7 @@ function createTargetDraft(provider = "", model = ""): RouteTargetDraft {
 
 type FailoverFormState = {
   recovery: GatewayFailoverPolicy
+  retryDraft: RetryDraft
   enabled: boolean
   retryAttempts: string
   modelFallbackMode: ModelFallbackMode
@@ -200,7 +202,11 @@ function buildRouteMapEntries(
 
 function toFailoverForm(policy: GatewayFailoverPolicyPayload): FailoverFormState {
   return {
+    retryDraft: retryDraft(policy),
     recovery: {
+      smartBudgetMode: policy.smartBudgetMode ?? "legacy",
+      smartChannelRetries: policy.smartChannelRetries ?? null,
+      retryInitialMs: policy.retryInitialMs ?? 1000, retryMaxMs: policy.retryMaxMs ?? 15000,
       enabled: policy.enabled, retryAttempts: policy.retryAttempts, maxFallbackAttempts: policy.maxFallbackAttempts,
       modelFallbackMode: policy.modelFallbackMode, customModelFallbacks: policy.customModelFallbacks,
       retryOnTimeout: policy.retryOnTimeout, retryOnNetworkError: policy.retryOnNetworkError,
@@ -562,7 +568,8 @@ function GlobalFailoverEditor({
   failoverModeLabel: string
   i18nLanguage: string
 }) {
-  const { t } = useTranslation()
+  const { t, i18n } = useTranslation()
+  const requestMode = failoverForm.recovery.smartFailover && failoverForm.recovery.smartBudgetMode === "request"
   return (
     <>
       <div className="flex flex-wrap items-center gap-2.5 border-b border-border px-4 sm:px-7 py-4">
@@ -636,7 +643,7 @@ function GlobalFailoverEditor({
           </Field>
 
           <Field>
-            <FieldLabel>{t("routes.failoverRetryRow")}</FieldLabel>
+            {!requestMode && <FieldLabel>{t("routes.failoverRetryRow")}</FieldLabel>}
             <div className="grid grid-cols-2 gap-3">
               <div>
                 <div className="mb-1 flex items-center text-[12px] text-muted-foreground">{t("routes.failoverRetryAttempts")}<RouteInfo topic="retry" label={t("routes.failoverRetryAttempts")} /></div>
@@ -653,7 +660,13 @@ function GlobalFailoverEditor({
                   {t("routes.failoverRangeHint", { min: failoverPolicy.limits.retryAttempts.min, max: failoverPolicy.limits.retryAttempts.max })}
                 </div>
               </div>
-              <div>
+              {requestMode ? (
+                <p className="self-center text-xs text-muted-foreground">
+                  {failoverForm.retryDraft.channel === null
+                    ? (i18n.language.startsWith("en") ? "Inherited by smart retries." : "智能模式正在继承此值。")
+                    : (i18n.language.startsWith("en") ? "Overridden by smart retries below." : "智能模式使用下方单渠道设置。")}
+                </p>
+              ) : <div>
                 <div className="mb-1 flex items-center text-[12px] text-muted-foreground">{t("routes.failoverMaxFallbackAttempts")}<RouteInfo topic="switches" label={t("routes.failoverMaxFallbackAttempts")} /></div>
                 <Input
                   type="number"
@@ -667,7 +680,7 @@ function GlobalFailoverEditor({
                 <div className="mt-1 text-[11px] text-muted-foreground">
                   {t("routes.failoverRangeHint", { min: failoverPolicy.limits.maxFallbackAttempts.min, max: failoverPolicy.limits.maxFallbackAttempts.max })}
                 </div>
-              </div>
+              </div>}
             </div>
           </Field>
 
@@ -705,9 +718,19 @@ function GlobalFailoverEditor({
 
         <RelaySettings
           policy={{ ...failoverForm.recovery, enabled: failoverForm.enabled }}
+          inherited={failoverForm.retryAttempts} hasPool={hasPool}
+          draft={failoverForm.retryDraft}
+          changeDraft={patch => setFailoverForm(prev => prev ? { ...prev, retryDraft: { ...prev.retryDraft, ...patch } } : prev)}
           budget={attemptBudget(failoverForm.retryAttempts, failoverForm.maxFallbackAttempts, failoverPolicy.limits, hasPool)}
-          onChange={(patch) => setFailoverForm((prev) => prev
-          ? { ...prev, recovery: { ...prev.recovery, ...patch } } : prev)} />
+          onChange={(patch) => setFailoverForm((prev) => {
+            if (!prev) return prev
+            const recovery = { ...prev.recovery, ...patch }
+            if (patch.smartFailover && failoverPolicy.updatedAt === null) recovery.smartBudgetMode = "request"
+            if (requestMode && (patch.smartBudgetMode === "legacy" || patch.smartFailover === false)) {
+              Object.assign(recovery, parseRetryDraft(prev.retryDraft) ?? {})
+            }
+            return { ...prev, recovery, retryDraft: patch.maxTotalAttempts === undefined ? prev.retryDraft : { ...prev.retryDraft, total: String(patch.maxTotalAttempts - 1) } }
+          })} />
 
         {/* 两种写法 hint */}
         <div className="mt-6 rounded-lg border border-border/60 bg-muted/30 p-4">
@@ -1184,7 +1207,10 @@ export function RoutesPage({
         failoverPolicy.limits.retryAttempts,
         t,
       )
-      const maxFallbackAttempts = parseBoundedInteger(
+      const requestMode = failoverForm.recovery.smartFailover && failoverForm.recovery.smartBudgetMode === "request"
+      const advanced = requestMode ? parseRetryDraft(failoverForm.retryDraft) : undefined
+      if (advanced === null) throw Error(english ? "Check retry counts and backoff delays." : "请检查智能重试次数和退避间隔。")
+      const maxFallbackAttempts = requestMode ? failoverPolicy.maxFallbackAttempts : parseBoundedInteger(
         failoverForm.maxFallbackAttempts,
         t("routes.failoverMaxFallbackAttempts"),
         failoverPolicy.limits.maxFallbackAttempts,
@@ -1200,6 +1226,7 @@ export function RoutesPage({
       }
       const next = await updateGatewayFailoverPolicy({
         ...failoverForm.recovery,
+        ...advanced,
         enabled: failoverForm.enabled,
         retryAttempts,
         modelFallbackMode: failoverForm.modelFallbackMode,
@@ -1759,7 +1786,9 @@ export function RoutesPage({
                           save={saveInlineRule} stale={!sameAlias || targetChanged} busy={submitting || savingFailover || sharedDirty}
                           message={sharedDirty ? (english ? "Save or reset the changes under Fallback first." : "请先保存或还原回退策略页的更改。") : ruleMessage} />}
                         {failoverPolicy && <p className="mt-3 flex flex-wrap items-center gap-1 text-xs text-muted-foreground">
-                          {t("routes.failoverGlobalTitle")} · {failoverPolicy.enabled ? `${t("routes.failoverRetryAttempts")} ${failoverPolicy.retryAttempts} · ${t("routes.failoverMaxFallbackAttempts")} ${failoverPolicy.maxFallbackAttempts}` : t("common.disabled")}
+                          {t("routes.failoverGlobalTitle")} · {failoverPolicy.enabled ? failoverPolicy.smartFailover && failoverPolicy.smartBudgetMode === "request"
+                            ? (english ? `Per channel: ${failoverPolicy.smartChannelRetries ?? failoverPolicy.retryAttempts} retries · Total: ${failoverPolicy.maxTotalAttempts - 1} retries` : `单渠道重试 ${failoverPolicy.smartChannelRetries ?? failoverPolicy.retryAttempts} 次 · 请求总重试 ${failoverPolicy.maxTotalAttempts - 1} 次`)
+                            : `${t("routes.failoverRetryAttempts")} ${failoverPolicy.retryAttempts} · ${t("routes.failoverMaxFallbackAttempts")} ${failoverPolicy.maxFallbackAttempts}` : t("common.disabled")}
                           <RouteInfo topic="global" label={t("routes.failoverGlobalTitle")} />
                         </p>}
                       </fieldset>
