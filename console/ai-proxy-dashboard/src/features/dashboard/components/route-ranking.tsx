@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react"
+import { type ReactNode, useEffect, useRef, useState } from "react"
 import { useTranslation } from "react-i18next"
 import {
   ArrowDownWideNarrow,
@@ -19,7 +19,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog"
 import { Switch } from "@/components/ui/switch"
-import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs"
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import type { ModelAlias, ProviderInfo } from "../types"
 import {
   defaultRule,
@@ -38,7 +38,7 @@ import {
 } from "./route-chain-model"
 import { ModelAvailability, PriceHelp, TargetPrice } from "./route-editor-tools"
 import { findProvider, getAliasTargets, type Target } from "./route-helper"
-import { InfoHint } from "./route-info"
+import { InfoHint, RouteInfo } from "./route-info"
 import { RankingFields } from "./route-ranking-fields"
 
 type Props = {
@@ -511,12 +511,15 @@ function RankingDialog({
             </Tabs>
           )}
         </DialogHeader>
-        <div className="min-h-0 min-w-0 overflow-y-auto overscroll-contain p-1">
-          {snapshot ? (
+        {snapshot ? (
+          <div className="min-h-0 min-w-0 overflow-y-auto overscroll-contain p-1">
             <Snapshot view={view} alias={alias} providers={providers} />
-          ) : (
-            <div className="grid min-w-0 gap-4 md:grid-cols-2">
-              <fieldset className="min-w-0" disabled={busy}>
+          </div>
+        ) : (
+          <div className="grid min-h-0 min-w-0 grid-cols-1 gap-4 overflow-y-auto overscroll-contain md:grid-cols-2 md:grid-rows-[minmax(0,1fr)] md:overflow-hidden">
+            {/* Only the scroll container is RTL, so the controls retain their reading order. */}
+            <div className="min-h-0 min-w-0 md:overflow-x-hidden md:overflow-y-auto md:overscroll-contain md:[direction:rtl]">
+              <fieldset dir="ltr" className="min-w-0 p-1 md:pl-2" disabled={busy}>
                 <RankingFields
                   rule={rule}
                   change={change}
@@ -526,11 +529,12 @@ function RankingDialog({
                   setBusy={setLoadingUsage}
                 />
               </fieldset>
+            </div>
               <section
                 aria-label={previewTitle}
                 ref={previewSection}
                 tabIndex={-1}
-                className="min-w-0 space-y-2 border-t pt-3 focus-visible:ring-2 focus-visible:ring-ring md:sticky md:top-0 md:max-h-[60dvh] md:self-start md:overflow-y-auto md:border-t-0 md:border-l md:pt-0 md:pl-4"
+                className="min-w-0 space-y-2 border-t pt-3 focus-visible:ring-2 focus-visible:ring-ring p-1 md:min-h-0 md:overflow-y-auto md:overscroll-contain md:border-t-0 md:border-l md:pl-4"
               >
                 <div className="flex flex-wrap items-center justify-between gap-1">
                   <h3 className="text-sm font-semibold">{previewTitle}</h3>
@@ -597,9 +601,8 @@ function RankingDialog({
                   </>
                 )}
               </section>
-            </div>
-          )}
-        </div>
+          </div>
+        )}
         <div className="grid min-w-0 gap-2 border-t pt-3">
           {error && (
             <p role="alert" className="text-destructive">
@@ -722,7 +725,14 @@ function RankingDialog({
 }
 
 // Keyed by saved alias ID in the editor: an old request can never populate a different alias.
-export function RouteRankingTools(props: Props) {
+export function RouteRankingTools({ children, tools, ...props }: Props & {
+  children: ReactNode
+  tools: ReactNode
+}) {
+  const { t } = useTranslation()
+  const [selected, setSelected] = useState<string>()
+  const [saving, setSaving] = useState(false)
+  const [error, setError] = useState("")
   const text = useText()
   const { alias, disabled, onUnauthorized } = props
   const [mode, setMode] = useState<"static" | "dynamic" | null>(null)
@@ -749,67 +759,103 @@ export function RouteRankingTools(props: Props) {
     }
   }, [id, revision, onUnauthorized])
   const title = text("动态组", "Dynamic group")
+  const tab = selected ?? (view?.rule?.enabled ? "dynamic" : "static")
+  const busy = disabled || saving
+
+  async function toggle(enabled: boolean) {
+    if (!alias || !view?.rule || busy) return
+    setSaving(true)
+    setError("")
+    try {
+      const fresh = await getDynamic(alias.id)
+      if (!fresh.rule || JSON.stringify(fresh.rule) !== JSON.stringify(view.rule)) {
+        setView(fresh)
+        setError(text("配置已变化，请核对后重试。", "Settings changed. Review them and retry."))
+        return
+      }
+      setView(await saveDynamic(alias.id, { ...fresh.rule, enabled }))
+      setSelected("dynamic")
+    } catch (err) {
+      if (err instanceof Error && err.message === "unauthorized") return onUnauthorized()
+      setError(text("切换失败，请刷新后重试。", "Could not switch the group. Reload and retry."))
+    } finally {
+      setSaving(false)
+    }
+  }
+
   return (
-    <>
-      <Button
-        ref={staticTrigger}
-        type="button"
-        size="xs"
-        variant="outline"
-        aria-haspopup="dialog"
-        disabled={disabled}
-        onClick={() => setMode("static")}
-      >
-        <ArrowDownWideNarrow />
-        {text("智能编排", "Smart ordering")}
-      </Button>
-      <span className="inline-flex min-w-0 items-center">
-        <Button
-          ref={dynamicTrigger}
-          type="button"
-          size="xs"
-          variant={view?.rule?.enabled ? "secondary" : "outline"}
-          aria-haspopup="dialog"
-          disabled={disabled || !alias || view === undefined}
-          onClick={() => {
-            if (view === null) {
-              setView(undefined)
-              setRevision((n) => n + 1)
-            } else setMode("dynamic")
-          }}
-        >
-          {alias && view === undefined ? (
-            <Loader2 className="animate-spin" />
-          ) : (
-            <ListRestart />
-          )}
-          {title}
-          {view === null
-            ? text(" · 读取失败，重试", " · Failed, retry")
-            : view?.rule?.enabled
-              ? text(" · 已启用", " · Enabled")
-              : null}
-        </Button>
-        <InfoHint
-          label={title}
-          description={
-            alias
-              ? text(
-                  "按已保存别名单独设置。只覆盖所选协议，其他协议不变。停用或没有有效候选时使用静态目标；执行链和地图显示静态配置。",
-                  "Configured separately per saved alias. Only the selected protocol is overridden. Disabling the group or having no eligible candidates restores static targets. Chain and map show static settings."
-                )
-              : text(
-                  "请先保存静态路由，再预览和设置动态组。",
-                  "Save the static route before configuring a dynamic group."
-                )
-          }
-        />
-      </span>
+    <Tabs className="min-w-0" value={tab} onValueChange={setSelected}>
+      <div className="flex flex-wrap items-center justify-between gap-1">
+        <div className="flex items-center gap-1 text-sm font-medium">
+          {t("routes.routeTargetsLabel")}
+          <RouteInfo topic="targets" label={t("routes.routeTargetsLabel")} />
+        </div>
+        <div className="flex items-center gap-1">
+          <TabsList aria-label={t("routes.routeTargetsLabel")}>
+            <TabsTrigger value="static">{text("静态组", "Static group")}</TabsTrigger>
+            <TabsTrigger value="dynamic">
+              {title}
+              {alias && view === undefined && <Loader2 className="animate-spin" />}
+              {view?.rule?.enabled && <span className="size-1.5 rounded-full bg-primary"><span className="sr-only">{t("common.enabled")}</span></span>}
+            </TabsTrigger>
+          </TabsList>
+          <InfoHint label={title} description={text(
+            "切换标签仅查看。启停动态组会立即生效，不保存静态草稿。仅覆盖同协议目标，无可用候选时使用已保存的静态目标。执行链和地图仍显示静态配置。",
+            "Tabs only change the view. Switching the group takes effect immediately without saving the draft. Only matching protocols are overridden. Empty groups fall back to saved targets. Chain and map show static settings."
+          )} />
+        </div>
+      </div>
+      <TabsContent value="static" className="min-w-0">
+        <div className="flex min-w-0 flex-col gap-1.5">
+          <div className="flex flex-wrap items-center gap-1.5 bg-card py-1 sm:sticky sm:top-0 sm:z-20 [&_button]:max-lg:min-h-11">
+            <Button ref={staticTrigger} type="button" size="xs" variant="outline" aria-haspopup="dialog"
+              disabled={busy} onClick={() => { setSelected("static"); setMode("static") }}>
+              <ArrowDownWideNarrow />
+              {text("智能编排", "Smart ordering")}
+            </Button>
+            {tools}
+          </div>
+          {children}
+        </div>
+      </TabsContent>
+      <TabsContent value="dynamic" className="min-w-0">
+        {!alias ? (
+          <p className="text-muted-foreground">{text("请先保存静态路由，再设置动态组。", "Save the route before setting up a dynamic group.")}</p>
+        ) : view === undefined ? (
+          <p role="status">{t("common.loading")}</p>
+        ) : view === null ? (
+          <Button type="button" variant="outline" size="sm" onClick={() => { setView(undefined); setRevision(n => n + 1) }}>
+            <RefreshCw />{text("读取失败，重试", "Load failed, retry")}
+          </Button>
+        ) : (
+          <div className="flex min-w-0 flex-col gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <label className="flex min-h-8 items-center gap-2 font-medium max-lg:min-h-11">
+                <Switch disabled={busy || !view.rule} checked={!!view.rule?.enabled} onCheckedChange={toggle} />
+                {text("启用动态组", "Enable group")}
+                {saving && <Loader2 className="size-3 animate-spin" />}
+              </label>
+              <Button ref={dynamicTrigger} type="button" variant="outline" size="sm" aria-haspopup="dialog"
+                disabled={busy} onClick={() => { setError(""); setMode("dynamic") }}>
+                <ListRestart />
+                {view.rule ? text("修改动态组", "Edit group") : text("配置动态组", "Configure group")}
+              </Button>
+            </div>
+            {error && <p role="alert" className="text-destructive">{error}</p>}
+            {view.rule ? <Snapshot view={view} alias={alias} providers={props.providers} /> : (
+              <p className="text-muted-foreground">{text("尚未配置动态组，当前使用静态目标。", "No group configured. Using static targets.")}</p>
+            )}
+          </div>
+        )}
+      </TabsContent>
       {mode && (
         <RankingDialog
           {...props}
           view={mode === "dynamic" ? (view ?? undefined) : undefined}
-          publish={setView}
+          publish={(next) => {
+            setView(next)
+            setSelected(next.rule ? "dynamic" : "static")
+          }}
           close={() => setMode(null)}
           restoreFocus={() =>
             (mode === "dynamic"
@@ -819,6 +865,6 @@ export function RouteRankingTools(props: Props) {
           }
         />
       )}
-    </>
+    </Tabs>
   )
 }

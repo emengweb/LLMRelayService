@@ -54,12 +54,74 @@ export function BatchTargets({ targets, providers, apply }: { targets: Target[];
   </Dialog>
 }
 
+// Keep the slots in place for hit testing; only the card follows the pointer.
+function startTargetDrag(handle: HTMLButtonElement, event: PointerEvent, index: number) {
+  const list = handle.closest('[data-target-list]')
+  const pane = handle.closest<HTMLElement>('[data-route-scroll]')
+  if (!list || !pane) return null
+  const slots = Array.from(list.querySelectorAll<HTMLElement>('[data-target-row]'))
+  const slot = slots[index]
+  const card = slot?.firstElementChild as HTMLElement | null
+  if (!card) return null
+  const offset = event.clientY - slot.getBoundingClientRect().top
+  let y = event.clientY
+  let frame = 0
+  let target = index
+  handle.setPointerCapture(event.pointerId)
+
+  function paint() {
+    frame = 0
+    const bounds = pane!.getBoundingClientRect()
+    const edge = y < bounds.top + 48 ? -1 : y > bounds.bottom - 48 ? 1 : 0
+    if (edge) {
+      const before = pane!.scrollTop
+      pane!.scrollTop += edge * 9
+      if (pane!.scrollTop !== before) frame = requestAnimationFrame(paint)
+    }
+    const first = slots[0].getBoundingClientRect().top
+    const last = slots[slots.length - 1].getBoundingClientRect().top
+    const top = Math.min(last, Math.max(first, y - offset))
+    const boundary = slots.findIndex(item => {
+      const rect = item.getBoundingClientRect()
+      return top < rect.top + rect.height / 2
+    })
+    const next = boundary < 0 ? slots.length - 1 : boundary
+    if (target !== next) slots[target]?.removeAttribute('data-drop')
+    target = Math.max(0, next)
+    if (target !== index) slots[target].dataset.drop = ''
+    card!.dataset.dragging = ''
+    card!.style.transform = `translateY(${top - slot.getBoundingClientRect().top}px)`
+  }
+  function cancel() {
+    cancelAnimationFrame(frame)
+    slots[target]?.removeAttribute('data-drop')
+    card!.removeAttribute('data-dragging')
+    card!.style.removeProperty('transform')
+    if (handle.hasPointerCapture(event.pointerId)) handle.releasePointerCapture(event.pointerId)
+  }
+  return {
+    pointerId: event.pointerId,
+    update(clientY: number) {
+      y = clientY
+      if (!frame) frame = requestAnimationFrame(paint)
+    },
+    finish(clientY: number) {
+      cancelAnimationFrame(frame)
+      y = clientY
+      if (clientY !== event.clientY || card.hasAttribute('data-dragging')) paint()
+      cancel()
+      return target
+    },
+    cancel,
+  }
+}
+
 export function RowActions({ index, count, move, copy, remove }: {
   index: number; count: number; move: (to: number) => void; copy: () => void; remove: () => void
 }) {
   const en = useEnglish()
-  const [dragging, setDragging] = useState(false)
-  const [to, setTo] = useState(index)
+  const drag = useRef<ReturnType<typeof startTargetDrag> | null>(null)
+  useEffect(() => () => drag.current?.cancel(), [])
   const toolbar = useRef<HTMLDivElement>(null)
   const removeButton = useRef<HTMLButtonElement>(null)
   const [slots, setSlots] = useState(2)
@@ -89,22 +151,30 @@ export function RowActions({ index, count, move, copy, remove }: {
   const removeLabel = en ? 'Remove' : '移除'
   const moreLabel = en ? 'More' : '更多'
   const iconClass = 'size-11 lg:size-8'
-  const destination = (el: HTMLElement, y: number) => {
-    const rows = el.closest('[data-target-list]')?.querySelectorAll<HTMLElement>('[data-target-row]')
-    if (!rows?.length) return index
-    const next = Array.from(rows).findIndex(row => row.getBoundingClientRect().bottom >= y)
-    return next < 0 ? rows.length - 1 : next
-  }
   return <>
-    <button type="button" className="flex h-9 min-w-10 touch-none select-none items-center justify-center gap-1 rounded text-muted-foreground hover:bg-muted focus-visible:ring-2 disabled:opacity-60 enabled:cursor-grab active:cursor-grabbing"
+    <button type="button" className="flex h-9 min-w-10 touch-none select-none items-center justify-center gap-1 rounded text-muted-foreground focus-visible:ring-2 disabled:opacity-60 enabled:cursor-grab active:cursor-grabbing"
       aria-label={`${en ? 'Move target' : '移动目标'} ${index+1}`} disabled={count < 2}
-      onKeyDown={e => { if (['ArrowUp','ArrowDown'].includes(e.key)) { e.preventDefault(); move(index + (e.key === 'ArrowUp' ? -1 : 1)) } }}
-      onPointerDown={e => { if(e.button !== 0) return; e.currentTarget.setPointerCapture(e.pointerId); setTo(index); setDragging(true) }}
-      onPointerMove={e => { if (dragging) setTo(destination(e.currentTarget,e.clientY)) }}
-      onPointerUp={e => { if(dragging) move(destination(e.currentTarget,e.clientY)); setDragging(false) }}
-      onLostPointerCapture={() => setDragging(false)}>
+      onKeyDown={e => {
+        if (e.key === 'Escape') { drag.current?.cancel(); drag.current = null }
+        if (!drag.current && ['ArrowUp','ArrowDown'].includes(e.key)) { e.preventDefault(); move(index + (e.key === 'ArrowUp' ? -1 : 1)) }
+      }}
+      onPointerDown={e => {
+        if (e.button !== 0 || !e.isPrimary || drag.current) return
+        drag.current = startTargetDrag(e.currentTarget, e.nativeEvent, index)
+      }}
+      onPointerMove={e => { if (drag.current?.pointerId === e.pointerId) drag.current.update(e.clientY) }}
+      onPointerUp={e => {
+        if (drag.current?.pointerId !== e.pointerId) return
+        const to = drag.current.finish(e.clientY)
+        drag.current = null
+        if (to !== index) move(to)
+      }}
+      onLostPointerCapture={e => {
+        if (drag.current?.pointerId !== e.pointerId) return
+        drag.current.cancel()
+        drag.current = null
+      }}>
       <GripVertical className="size-4"/><span className="font-mono text-xs">{index+1}</span>
-      {dragging && <span className="rounded bg-primary px-1 text-primary-foreground">→ {to+1}</span>}
     </button>
     <span className={index ? 'text-xs text-muted-foreground' : 'text-xs font-semibold text-primary'}>{index ? (en ? 'Backup' : '备用') : (en ? 'Primary' : '首选')}</span>
     <div ref={toolbar} className="flex min-w-0 flex-1 items-center justify-end text-muted-foreground">

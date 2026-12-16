@@ -2,6 +2,7 @@ import { useId, useRef, useState } from "react"
 import { Plus, Trash2 } from "lucide-react"
 import { useTranslation } from "react-i18next"
 
+import type { attemptBudget } from "./attempt-budget"
 import { GeekBadge } from "./geek-badge"
 import { InfoHint } from "./route-info"
 import { Button } from "@/components/ui/button"
@@ -71,7 +72,10 @@ function numberInRange(value: string, min: number, max: number): number | null {
     : null
 }
 
+type Budget = ReturnType<typeof attemptBudget>
+
 function BudgetInput({
+  budget,
   id,
   label,
   value,
@@ -88,23 +92,31 @@ function BudgetInput({
   max: number
   help: string
   invalidText: string
+  budget?: Budget
   onChange: (value: number) => void
 }) {
   const [draft, setDraft] = useState(String(value))
   const [reverted, setReverted] = useState(false)
   const parsed = numberInRange(draft, min, max)
   const invalid = parsed === null
+  const zh = useTranslation().i18n.language.startsWith("zh")
+  const short = budget && parsed !== null && parsed < budget.total
 
   return (
     <div className="min-w-0 space-y-2">
-      <Label htmlFor={id}>{label}</Label>
+      <div className="flex items-center gap-1">
+        <Label htmlFor={id}>{label}</Label>
+        {budget !== undefined && <InfoHint label={label} description={zh
+          ? "一次请求共用一个上限，首发、重试和切换后的请求都计数。建议值 =（1 + 最大模型回退次数）×（1 + 单路由重试次数）。账号池重试不叠加；普通重试为 0 时，按每个目标都可能换号一次预留。错误动作、冷却和超时可能让请求提前结束。"
+          : "One cap covers the initial request, retries and fallbacks. Recommended: (1 + max fallbacks) × (1 + retries per target). Pool retries do not stack. With zero retries, allow one retry per target if pools are enabled. Actions, cooldowns or timeouts can end a request sooner."} />}
+      </div>
       <Input
         id={id}
         type="text"
         inputMode="numeric"
         value={draft}
         aria-invalid={invalid}
-        aria-describedby={`${id}-help`}
+        aria-describedby={budget === undefined ? `${id}-help` : `${id}-help ${id}-recommendation`}
         onChange={(event) => {
           setDraft(event.target.value)
           setReverted(false)
@@ -137,6 +149,16 @@ function BudgetInput({
       >
         {invalid || reverted ? invalidText : help}
       </p>
+      {budget !== undefined && (
+        <p id={`${id}-recommendation`} role="status" className={short ? "text-xs text-lrs-warn" : "text-xs text-muted-foreground"}>
+          {budget ? <>
+            <strong>{zh ? `建议至少 ${budget.total} 次` : `Recommended minimum: ${budget.total}`}</strong>
+            {zh ? `（${budget.targets} 个目标 × 每个 ${budget.perTarget} 次）` : ` (${budget.targets} targets × ${budget.perTarget} each)`}
+            {budget.pool && (zh ? "，已预留账号池重试。" : ", including pool retries.")}
+            {short && <span className="block">{zh ? "当前上限偏低，可能提前停止重试或回退。" : "This cap may cut retries or fallbacks short."}</span>}
+          </> : (zh ? "请先填写范围内的重试和回退整数。" : "Enter valid retry and fallback counts first.")}
+        </p>
+      )}
     </div>
   )
 }
@@ -166,10 +188,12 @@ function errorFields(
 }
 
 export function RelaySettings({
+  budget,
   policy,
   onChange,
 }: {
   policy: GatewayFailoverPolicy
+  budget: Budget
   onChange: (patch: Partial<GatewayFailoverPolicy>) => void
 }) {
   const { i18n } = useTranslation()
@@ -451,7 +475,7 @@ export function RelaySettings({
   }
 
   return (
-    <section aria-label={text.section} className="space-y-6">
+    <section aria-label={text.section} className="mt-6 flex flex-col gap-6">
       <div className="space-y-4 rounded-xl border border-border p-4">
         <div className="space-y-1">
           <h3 className="text-sm font-semibold">{text.statusTitle}</h3>
@@ -608,6 +632,7 @@ export function RelaySettings({
               ).map(([field, label, min, max, value, help]) => (
                 <BudgetInput
                   key={`${field}-${value}`}
+                  budget={field === "maxTotalAttempts" ? budget : undefined}
                   id={`${id}-${field}`}
                   label={label}
                   value={value}

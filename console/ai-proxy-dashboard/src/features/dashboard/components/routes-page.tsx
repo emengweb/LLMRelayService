@@ -83,6 +83,7 @@ import { attachMenu, format, issues, findProvider, getAliasTargets, type Target 
 import { getPrices, takeRouteDraft } from "./price-client"
 import { draftTargets, targetKey } from "./route-import"
 import { RouteRankingTools } from "./route-ranking"
+import { attemptBudget } from "./attempt-budget"
 import { RelaySettings } from "./relay-settings"
 import { RouteDiagnostics } from "./route-diagnostics"
 import { RouteTools } from "./route-tools"
@@ -228,12 +229,11 @@ function parseBoundedInteger(value: string, label: string, limit: { min: number;
   const trimmed = value.trim()
   if (!trimmed) throw new Error(t("routes.failoverValidationRequired", { label }))
   const parsed = Number(trimmed)
-  if (!Number.isFinite(parsed)) throw new Error(t("routes.failoverValidationNumber", { label }))
-  const normalized = Math.trunc(parsed)
-  if (normalized < limit.min || normalized > limit.max) {
+  if (!Number.isInteger(parsed)) throw new Error(t("routes.failoverValidationNumber", { label }))
+  if (parsed < limit.min || parsed > limit.max) {
     throw new Error(t("routes.failoverValidationRange", { label, min: limit.min, max: limit.max }))
   }
-  return normalized
+  return parsed
 }
 
 function parseCustomModelFallbacks(
@@ -292,10 +292,12 @@ function FailoverTriggerCheckbox({
 function AliasForm({
   draft,
   providers,
-  stats, prices, reloadPrices, copy, onChange,
+  stats, prices, reloadPrices, copy, onChange, ranking, tools,
 }: {
   draft: typeof EMPTY_FORM
   providers: ProviderInfo[]
+  ranking: Omit<React.ComponentProps<typeof RouteRankingTools>, "children" | "tools" | "targets" | "providers">
+  tools: React.ReactNode
   stats: Map<string, ConsoleStatsBucket>
   prices: RoutePrices
   reloadPrices: () => void
@@ -328,18 +330,16 @@ function AliasForm({
           onChange={(e) => onChange({ alias: e.target.value })}
         />
       </Field>
-      <Field>
-        <div className="flex items-center justify-between gap-3">
-          <div>
-            <div className="flex items-center gap-1"><FieldLabel>{t("routes.routeTargetsLabel")}</FieldLabel><RouteInfo topic="targets" label={t("routes.routeTargetsLabel")} /></div>
-            <FieldDescription>{t("routes.routeTargetsHint")}</FieldDescription>
-          </div>
+      <RouteRankingTools key={ranking.alias?.id ?? 'new'} {...ranking} providers={providers}
+        targets={draftTargets(targets, providers)} tools={tools}>
+        <div className="flex items-center justify-between gap-2">
+          <p className="text-[11px] leading-4 text-muted-foreground">{t("routes.routeTargetsHint")}</p>
           <Button type="button" variant="outline" size="xs" onClick={() => onChange({ targets: [...targets, createTargetDraft()] })}>
             <Plus data-icon="inline-start" />
             {t("routes.routeTargetAdd")}
           </Button>
         </div>
-        <div className="flex flex-wrap items-center gap-x-2 text-xs text-muted-foreground">
+        <div className="flex flex-wrap items-center gap-x-2 text-[11px] text-muted-foreground">
           <span className="inline-flex items-center">{en ? 'Channel · 24h success / mean time' : '渠道 · 近 24 小时成功率 / 平均耗时'}<RouteInfo topic="metrics" label={en ? 'Channel statistics' : '渠道统计'} /></span>
           <span className="inline-flex items-center">{en ? 'Effective price' : '实际价格'}<PriceHelp /></span>
           <Button type="button" variant="ghost" size="xs" disabled={prices === "loading"} onClick={reloadPrices}>
@@ -356,7 +356,8 @@ function AliasForm({
             const modelPrice = typeof prices !== 'string' ? prices.models.get(targetKey({ provider: uuid, model: target.model })) : undefined
 
             return (
-              <div key={target.id} data-target-row className="min-w-0 rounded-lg border border-border/70 px-3 pb-3">
+              <div key={target.id} data-target-row className="relative min-w-0 rounded-lg data-[drop]:ring-2 data-[drop]:ring-primary/50">
+                <div className="rounded-lg border border-border/70 bg-card px-2.5 pb-2 data-[dragging]:relative data-[dragging]:z-10 data-[dragging]:shadow-lg data-[dragging]:ring-1 data-[dragging]:ring-primary/40">
                 <div className="flex items-center gap-1">
                   <RowActions index={index} count={targets.length} copy={() => copy([target])} remove={() => removeTarget(target.id)} move={to => onChange({ targets: moveTarget(targets, index, to) })} />
                 </div>
@@ -397,8 +398,8 @@ function AliasForm({
                   </SelectContent>
                 </Select>
                 </div>
-                {selectedProvider && <div className="mt-2 grid gap-0.5">
-                  {selectedProvider.remark && <span className="text-xs whitespace-pre-line wrap-anywhere text-muted-foreground">{selectedProvider.remark}</span>}
+                {selectedProvider && <div className="mt-1.5 flex flex-wrap items-center gap-x-3 text-[11px] leading-4 text-muted-foreground [&_span]:text-[length:inherit] [&_span]:leading-[inherit]">
+                  {selectedProvider.remark && <span className="w-full truncate" title={selectedProvider.remark}>{selectedProvider.remark}</span>}
                   <span className="flex flex-wrap items-center gap-x-2 text-xs text-muted-foreground">
                     {selectedProvider.type === 'openai' ? 'OpenAI' : 'Anthropic'}
                     <ChannelStats provider={selectedProvider} stats={stats.get(selectedProvider.channelName)} />
@@ -408,12 +409,12 @@ function AliasForm({
                 </div>}
                 {target.provider && !selectedProvider && <p className="text-xs text-destructive">{en ? 'Missing channel' : '渠道不存在'} · {target.provider}</p>}
                 {target.model && selectedProvider && !availableModels.some(m => m.model === target.model) && <p className="text-xs text-destructive">{en ? 'Unlisted model' : '未声明模型'} · {target.model}</p>}
-
+                </div>
               </div>
             )
           })}
         </div>
-      </Field>
+      </RouteRankingTools>
       <Field>
         <label className="flex items-center gap-2 text-sm text-foreground">
           <Checkbox checked={draft.visible} onCheckedChange={(value) => onChange({ visible: value === true })} />
@@ -540,6 +541,7 @@ function RouteMapRouteList({ routes, emptyLabel }: { routes: RouteMapRoute[]; em
 }
 
 function GlobalFailoverEditor({
+  hasPool,
   failoverForm,
   failoverPolicy,
   setFailoverForm,
@@ -549,6 +551,7 @@ function GlobalFailoverEditor({
   failoverFeedback,
   failoverModeLabel,
 }: {
+  hasPool: boolean
   failoverForm: FailoverFormState
   failoverPolicy: GatewayFailoverPolicyPayload
   setFailoverForm: (fn: (prev: FailoverFormState | null) => FailoverFormState | null) => void
@@ -640,6 +643,9 @@ function GlobalFailoverEditor({
                 <Input
                   type="number"
                   className="font-mono"
+                  aria-label={t("routes.failoverRetryAttempts")}
+                  min={failoverPolicy.limits.retryAttempts.min}
+                  max={failoverPolicy.limits.retryAttempts.max}
                   value={failoverForm.retryAttempts}
                   onChange={(e) => setFailoverForm((c) => c ? { ...c, retryAttempts: e.target.value } : c)}
                 />
@@ -652,6 +658,9 @@ function GlobalFailoverEditor({
                 <Input
                   type="number"
                   className="font-mono"
+                  aria-label={t("routes.failoverMaxFallbackAttempts")}
+                  min={failoverPolicy.limits.maxFallbackAttempts.min}
+                  max={failoverPolicy.limits.maxFallbackAttempts.max}
                   value={failoverForm.maxFallbackAttempts}
                   onChange={(e) => setFailoverForm((c) => c ? { ...c, maxFallbackAttempts: e.target.value } : c)}
                 />
@@ -694,7 +703,10 @@ function GlobalFailoverEditor({
           </Field>
         </FieldGroup>
 
-        <RelaySettings policy={failoverForm.recovery} onChange={(patch) => setFailoverForm((prev) => prev
+        <RelaySettings
+          policy={{ ...failoverForm.recovery, enabled: failoverForm.enabled }}
+          budget={attemptBudget(failoverForm.retryAttempts, failoverForm.maxFallbackAttempts, failoverPolicy.limits, hasPool)}
+          onChange={(patch) => setFailoverForm((prev) => prev
           ? { ...prev, recovery: { ...prev.recovery, ...patch } } : prev)} />
 
         {/* 两种写法 hint */}
@@ -1454,6 +1466,7 @@ export function RoutesPage({
                   <div className="flex flex-wrap items-center justify-end gap-2 px-4 py-2">{diagnose}</div>
                   {undo && undo.after === failoverForm && <Button variant="outline" onClick={() => {setFailoverForm(undo.before);setUndo(null)}}>{i18n.language.startsWith("en") ? "Undo draft change" : "撤销草稿更改"}</Button>}
                   <GlobalFailoverEditor
+                    hasPool={providers.some(p => p.enabled && p.accountPoolRetry)}
                     failoverForm={failoverForm}
                     failoverPolicy={failoverPolicy}
                     setFailoverForm={setFailoverForm}
@@ -1718,23 +1731,22 @@ export function RoutesPage({
                         </Button>
                       </div>
                     </div>
-                    <div className="flex-1 overflow-auto px-4 sm:px-7 py-6">
-                      <div className="mb-3 flex flex-wrap items-center gap-2 bg-card py-1 sm:sticky sm:top-0 sm:z-10 [&_button]:max-lg:min-h-11">
-                        <Button size="xs" variant="outline" onClick={() => copyTargets(draft.targets)}>{english ? "Copy targets" : "复制配置"}</Button>
-                        <RouteRankingTools key={editTarget?.id ?? 'new'} alias={editTarget} targets={draftTargets(draft.targets, providers)}
-                          providers={providers} disabled={submitting || savingFailover || deletingId !== null} onApply={changeTargets} onUnauthorized={onUnauthorized} />
-                        <RouteTools targets={draft.targets} alias={draft.alias} providers={providers} aliases={aliases ?? []}
-                          prices={typeof prices === 'string' ? undefined : prices}
-                          onApply={changeTargets} onClone={cloneRoute} disabled={submitting || savingFailover} />
-                        <BatchTargets targets={draft.targets} providers={providers} apply={changeTargets} />
-                        {failoverPolicy && <RouteChain alias={modelName} targets={draft.targets} providers={providers} aliases={previewAliases} fallbacksText={ruleText} policy={failoverPolicy} />}
-                        {previousTargets && <Button variant="ghost" size="xs" onClick={() => {setDraft({ ...draft, targets: previousTargets }); setPreviousTargets(null); setImported(null)}}><RotateCcw/>{english ? "Undo targets" : "撤销目标修改"}</Button>}
-                      </div>
+                    <div data-route-scroll className="flex-1 overflow-auto px-4 sm:px-7 py-6">
                       {imported && <p role="status" className="mb-3 rounded-md bg-accent/50 px-3 py-2 text-xs leading-relaxed">
                         {english ? `From Models: ${imported.added} added, ${imported.skipped} duplicates skipped. No changes saved.` : `已从模型页添加 ${imported.added} 项，跳过 ${imported.skipped} 个重复目标。尚未保存。`}
                       </p>}
                       <fieldset disabled={submitting || savingFailover} className="min-w-0">
                         <AliasForm
+                          ranking={{ alias: editTarget, disabled: submitting || savingFailover || deletingId !== null, onApply: changeTargets, onUnauthorized }}
+                          tools={<>
+                            <Button size="xs" variant="outline" onClick={() => copyTargets(draft.targets)}>{english ? "Copy targets" : "复制配置"}</Button>
+                            <RouteTools targets={draft.targets} alias={draft.alias} providers={providers} aliases={aliases ?? []}
+                              prices={typeof prices === 'string' ? undefined : prices}
+                              onApply={changeTargets} onClone={cloneRoute} disabled={submitting || savingFailover} />
+                            <BatchTargets targets={draft.targets} providers={providers} apply={changeTargets} />
+                            {failoverPolicy && <RouteChain alias={modelName} targets={draft.targets} providers={providers} aliases={previewAliases} fallbacksText={ruleText} policy={failoverPolicy} />}
+                            {previousTargets && <Button variant="ghost" size="xs" onClick={() => {setDraft({ ...draft, targets: previousTargets }); setPreviousTargets(null); setImported(null)}}><RotateCcw/>{english ? "Undo targets" : "撤销目标修改"}</Button>}
+                          </>}
                           draft={draft} stats={stats} copy={copyTargets} providers={providers} prices={prices} reloadPrices={reloadPrices}
                           onChange={patch => {
                             if (patch.targets && patch.targets !== draft.targets) setPreviousTargets(draft.targets)
